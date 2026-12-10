@@ -1883,6 +1883,9 @@ async function _runSalvageMerge(pkg,mode,srcName){
   const unknownSlots=new Set();
   const badgeIds=new Set();
   const regLabels=new Set(S.subjects.map(s=>s.label));
+  // 紙から読んでいない欄（null・項目なし）は控えの値を残す。週ごとに記録して案内する
+  const notRead={memo:new Set(),week:new Set(),sched:new Set()};
+  const isUnread=v=>v===null||v===undefined;
 
   for(const pg of pkg.pages){
     const m=pg.month,w=pg.week;
@@ -1944,32 +1947,36 @@ async function _runSalvageMerge(pkg,mode,srcName){
       if(hadBase&&(old.s1||old.s2)&&!_cellSame(old,v)) conflictWeeks.add(`${loc.month}-${loc.week}`);
       setCell(loc.month,loc.week,sid,dk,v);
     }
-    // 日ごとのメモ
-    const memos=pg.memos||{};
+    // 日ごとのメモ（値あり→紙／""→空欄／null・項目なし→読んでいないので控えのまま）
+    const memos=pg.memos;
     for(const key of SALVAGE_MEMO_KEYS){
       for(const dk of days){
-        const val=String((memos[key]||{})[dk]??'');
+        const raw=(memos&&!isUnread(memos[key]))?memos[key][dk]:null;
+        if(isUnread(raw)){notRead.memo.add(_sWeekLabel(m,w));continue;}
+        const val=String(raw);
         const loc=ownerOf(dk);if(!loc) continue;
         const old=getWeekMemos(loc.month,loc.week)[key][dk]||'';
         if(hadBase&&old&&old!==val) conflictWeeks.add(`${loc.month}-${loc.week}`);
         setWeekMemo(loc.month,loc.week,key,val,dk);
       }
     }
-    // 週のメモ（週めあて・おしらせ・校内メモ）
-    const wm=pg.weekMemos||{};
+    // 週のメモ（週めあて・おしらせ・校内メモ）：同じく3つの状態で扱う
+    const wm=pg.weekMemos;
     const oldW=getWeekMemos(m,w);
     const putW=(key,val,oldVal)=>{
-      val=String(val??'');
+      if(isUnread(wm)||isUnread(val)){notRead.week.add(_sWeekLabel(m,w));return;}
+      val=String(val);
       if(hadBase&&oldVal&&oldVal!==val) conflictWeeks.add(`${m}-${w}`);
       setWeekMemo(m,w,key,val);
     };
-    putW('weekly_aim',wm.weekly_aim,oldW.weekly_aim);
-    putW('notice',wm.notice,oldW.notice);
-    for(let i=0;i<5;i++) putW('note_'+i,(wm.notes||[])[i],oldW.notes[i]);
-    // 行事（紙の改行 → 全角スペース）
-    const sch=pg.schedule||{};
+    putW('weekly_aim',wm?wm.weekly_aim:null,oldW.weekly_aim);
+    putW('notice',wm?wm.notice:null,oldW.notice);
+    for(let i=0;i<5;i++) putW('note_'+i,(wm&&Array.isArray(wm.notes))?wm.notes[i]:null,oldW.notes[i]);
+    // 行事（紙の改行 → 全角スペース）：同じく3つの状態で扱う
+    const sch=pg.schedule;
     for(const dk of days){
-      const raw=sch[dk];
+      const raw=isUnread(sch)?null:sch[dk];
+      if(isUnread(raw)){notRead.sched.add(_sWeekLabel(m,w));continue;}
       const val=Array.isArray(raw)?raw.map(s=>String(s).trim()).filter(Boolean).join('　'):String(raw??'').trim().replace(/\n+/g,'　');
       const iso=dateOf(dk);
       if(hadBase&&S.schedule[iso]&&S.schedule[iso]!==val) conflictWeeks.add(`${m}-${w}`);
@@ -2015,6 +2022,10 @@ async function _runSalvageMerge(pkg,mode,srcName){
     add('conflict',`${_sWeekLabel(m,w)}：控えと紙で内容が違ったため、紙の内容にしました。確認してください。`,{m,w});});
   paperConflict.forEach(k=>{const [m,w]=k.split('-').map(Number);
     add('conflict',`${_sWeekLabel(m,w)}：月をまたぐ週で、2枚の紙の内容が違いました。先に読んだ紙の内容にしています。確認してください。`,{m,w});});
+  const keepMsg=mode==='new'?'空欄のままです':'控えの内容のままです';
+  if(notRead.memo.size) add('notRead',`日ごとのメモ（朝・業間・昼休み・下校・宿題・連絡）を紙から取り込んでいない週があります（${[...notRead.memo].join('、')}）。${keepMsg}。必要なら入力してください。`);
+  if(notRead.week.size) add('notRead',`週のメモ（週めあて・おしらせ・校内メモ）を紙から取り込んでいない週があります（${[...notRead.week].join('、')}）。${keepMsg}。必要なら入力してください。`);
+  if(notRead.sched.size) add('notRead',`行事を紙から取り込んでいない週があります（${[...notRead.sched].join('、')}）。${keepMsg}。必要なら入力してください。`);
   if(unknownSlots.size) add('settings',`時程にないコマ（${[...unknownSlots].join('、')}）がありました。時程を設定してから、該当の週を入力してください。`,{tab:'slots'});
   if(unknownSubj.size) add('settings',`教科設定にない教科（${[...unknownSubj].join('、')}）があります。教科設定に追加してください。`,{tab:'subjects'});
   const activeIds=new Set(S.koury.children.filter(c=>c.active).map(c=>c.id));
@@ -2100,8 +2111,8 @@ function _renderSalvageBanner(){
   updateBannerMargin();
 }
 const SALVAGE_TYPE_LABEL={settings:'設定',mismatch:'時数の不一致',missingWeek:'紙にない週',missingDays:'紙にない曜日',
-  unreadable:'読み取れなかった箇所',conflict:'内容の違い',oldFilled:'控えで補った週'};
-const SALVAGE_TYPE_ORDER=['settings','mismatch','unreadable','conflict','missingDays','missingWeek','oldFilled'];
+  unreadable:'読み取れなかった箇所',conflict:'内容の違い',oldFilled:'控えで補った週',notRead:'紙から取り込んでいない欄'};
+const SALVAGE_TYPE_ORDER=['settings','mismatch','unreadable','conflict','notRead','missingDays','missingWeek','oldFilled'];
 function openSalvagePanel(){
   if(!_salvageActive()) return;
   const old=document.getElementById('salvage-panel-bg');if(old)old.remove();
