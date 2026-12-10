@@ -733,6 +733,13 @@ table.jrt tbody td:first-child{text-align:left;font-weight:600;font-size:11px}
         <small>基本情報を入力して新規作成します</small>
       </span>
     </button>
+    <button class="startup-btn startup-btn-new" id="startup-salvage" style="border-color:#b39ddb;color:#5e35b1">
+      <span class="startup-btn-icon">🧩</span>
+      <span class="startup-btn-text">
+        紙の週案から復旧する
+        <small>データを失ったときに、印刷した週案から読み取ったデータ（復旧用JSON）を取り込みます</small>
+      </span>
+    </button>
   </div>
 </div>
 
@@ -1655,10 +1662,10 @@ async function _showBackupFailure(dir,msg,text,srcName){
   const nd=await _chooseBackupDir();
   if(nd) await _makeStartupBackup(text,srcName);
 }
-// 読み込み成功後に呼ぶ（バックアップ自体を開いた場合は案内を出す）
-function _afterFileOpened(text,srcName){
+// 読み込み成功後に呼ぶ（起動時バックアップ → 復旧データの取り込み／復旧中の案内）
+async function _afterFileOpened(text,srcName){
   if(_isBackupName(srcName)){
-    _showSaveDialog({
+    await _showSaveDialog({
       id:'backup-dialog-bg',color:'#1565c0',
       title:'🗂 起動時バックアップを開きました',
       html:'このファイルは、別のファイルを開いた時点の状態を控えた「起動時バックアップ」です。<br>'+
@@ -1666,9 +1673,11 @@ function _afterFileOpened(text,srcName){
         '・元に戻したい場合は、保存するときに<b>元のファイル（名前に「'+BACKUP_SUFFIX+'」が付いていないもの）</b>を選んでください。',
       buttons:[{label:'わかりました',value:'ok',primary:true}]
     });
-    return;
+  } else {
+    await _makeStartupBackup(text,srcName);
   }
-  _makeStartupBackup(text,srcName);
+  if(_consumePendingSalvage(srcName)) return;
+  _showSalvageNotice();
 }
 // 設定画面（アプリ管理）のバックアップ欄
 async function _renderBackupCfg(){
@@ -1698,6 +1707,476 @@ async function _renderBackupCfg(){
     await _kvSet('backupDir',undefined);
     _renderBackupCfg();
   };
+}
+
+// ─── 紙の週案からの復旧（サルベージ）─────────────────────────────
+// 生成AIが印刷物（PDF）から読み取った「復旧用JSON（format: shuan-salvage）」を取り込む。
+// ・設定は紙にないため、新規で作るか、古い控え（または今開いているデータ）の設定を使う
+// ・紙と控えで同じ週がある場合は紙を優先する
+// ・取り込み後、印刷された「当週実施数」とアプリの計算を週ごとに照合する
+// ・S.salvage=1 の間は残り作業（S.salvageInfo.tasks）を案内し、完了確認後の保存で0にする
+const SALVAGE_FORMAT='shuan-salvage';
+const SALVAGE_MEMO_KEYS=['asa','gyoukan','lunch','leave','hw','renraku'];
+const SALVAGE_DAY_JA={'日':'sun','月':'mon','火':'tue','水':'wed','木':'thu','金':'fri','土':'sat'};
+let _pendingSalvage=null; // 設定の用意が済んだら取り込む復旧データ
+
+function _salvageActive(){return S.salvage===1&&S.salvageInfo&&Array.isArray(S.salvageInfo.tasks);}
+function _sNormDay(d){
+  if(d==null) return null;
+  const t=String(d).trim();
+  if(DKEYS.includes(t)) return t;
+  return SALVAGE_DAY_JA[t.charAt(0)]||null;
+}
+function _sParseIso(iso){
+  const m=String(iso||'').match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  return m?new Date(+m[1],+m[2]-1,+m[3]):null;
+}
+function _sSlotId(label){
+  const t=String(label==null?'':label).replace(/\s/g,'');
+  if(!t) return null;
+  const num=t.replace(/(時間目|校時)$/,'');
+  let sl=S.slots.find(s=>s.id===t||s.label===t)||
+         S.slots.find(s=>s.base==='full'&&(s.label===num||s.id===num))||
+         S.slots.find(s=>s.label&&s.base!=='full'&&(s.label.startsWith(t)||t.startsWith(s.label)));
+  return sl&&sl.base!=='none'?sl.id:null;
+}
+function _sWeekLabel(m,w){return `${m}月 第${w}週`;}
+function _sR1(x){return Math.round((+x||0)*10)/10;}
+
+// 復旧用JSONの読み込みと検査
+function _parseSalvage(text){
+  let p;
+  try{p=JSON.parse(text);}catch(e){throw new Error('JSONとして読み取れません（'+e.message+'）');}
+  if(!p||p.format!==SALVAGE_FORMAT||!Array.isArray(p.pages))
+    throw new Error('紙の週案の復旧用データ（format: "shuan-salvage"）ではありません');
+  if(!p.pages.length) throw new Error('週のデータ（pages）が空です');
+  p.pages.forEach((pg,i)=>{
+    pg.month=+pg.month;pg.week=+pg.week;
+    if(!(pg.month>=1&&pg.month<=12)||!(pg.week>=1&&pg.week<=6))
+      throw new Error(`${i+1}件目のページ：月・週（month・week）が読み取れていません`);
+  });
+  p.header=p.header||{};
+  return p;
+}
+
+// 復元できないもの（説明用）
+const SALVAGE_NOT_RESTORABLE=
+  '<ul style="margin:4px 0 8px 18px;padding:0">'+
+  '<li>教科の一覧と集計先、計画時数（配当時数）</li>'+
+  '<li>時程（モジュールの有無・単位など）</li>'+
+  '<li>交流児童の設定</li>'+
+  '<li>授業日の設定（祝日・休業日）と長期休業の期間</li>'+
+  '<li>印刷していない週、印刷時に表示していなかった曜日</li>'+
+  '<li>紙に手書きで書き足した内容</li></ul>';
+
+// 入口：復旧用JSONを選ぶ（起動画面・アプリ管理から）
+function startSalvageImport(){
+  const inp=document.createElement('input');
+  inp.type='file';inp.accept='.json,application/json';
+  inp.onchange=async()=>{
+    const f=inp.files[0];if(!f) return;
+    let pkg;
+    try{pkg=_parseSalvage(await f.text());}
+    catch(e){alert('復旧用データを読み込めませんでした：\n'+e.message);return;}
+    pkg._fileName=f.name;
+    _askSalvageBase(pkg);
+  };
+  inp.click();
+}
+
+// 設定をどうするかを選ぶ
+async function _askSalvageBase(pkg){
+  const n=pkg.pages.length;
+  const y=pkg.header.year||S.year;
+  const buttons=[
+    {label:'新規で設定を作る',value:'new',primary:true},
+    {label:'古い控えのファイルを使う',value:'old',primary:true}
+  ];
+  if(appStarted) buttons.push({label:'いま開いているデータを使う',value:'current'});
+  buttons.push({label:'中止',value:'cancel'});
+  const ans=await _showSaveDialog({
+    id:'salvage-dialog-bg',color:'#5e35b1',
+    title:'🧩 紙の週案から復旧します',
+    html:`読み込んだ復旧用データ：<b>${_esc(pkg._fileName)}</b>（${y}年度・${n}週分）<br><br>`+
+      '<b>紙からは、次のものは復元できません。</b>'+SALVAGE_NOT_RESTORABLE+
+      '教科・時程などの設定をどうするか選んでください。設定によって時数の計算が変わるため、照合は設定を決めた後に行います。<br>'+
+      '・<b>新規で設定を作る</b>：いつもの新規作成の画面で、学年などを入力します（学級名・担任名は紙から入れておきます）。<br>'+
+      '・<b>古い控えのファイルを使う</b>：控えの設定を使います。紙で欠けている週は、控えの内容で補えます。紙と控えで同じ週がある場合は、紙を優先します。'+
+      (appStarted?'<br>・<b>いま開いているデータを使う</b>：開いているデータの設定を使います（扱いは古い控えと同じです）。':''),
+    buttons
+  });
+  if(ans==='cancel'||!ans) return;
+  if(appStarted&&hasUnsavedChanges&&!confirm('いま開いているデータに、保存していない変更があります。\n復旧を続けると、その変更に復旧データを重ねます（新規・古い控えを選んだ場合は、いまのデータを閉じます）。\n\n続けますか？')) return;
+  if(ans==='current'){_runSalvageMerge(pkg,'current',fileHandle?fileHandle.name:'');return;}
+  _pendingSalvage={pkg,mode:ans};
+  if(ans==='new'){
+    // 新規作成の画面へ（紙の見出しから年度・学級名・担任名を入れておく）
+    if(pkg.header.year) S.year=+pkg.header.year;
+    if(pkg.header.cls) S.cls=String(pkg.header.cls);
+    if(pkg.header.teacher) S.teacher=String(pkg.header.teacher);
+    if(pkg.header.school) S.schoolName=String(pkg.header.school);
+    document.getElementById('inp-year').querySelectorAll('option').forEach(o=>{o.selected=(+o.value===S.year);});
+    document.getElementById('inp-class').value=S.cls;
+    document.getElementById('inp-teacher').value=S.teacher;
+    if(appStarted){ // 作業中のデータを閉じて、まっさらな状態から新規作成する
+      db={};fileHandle=null;_loadedFromJson=false;
+      Object.assign(S,{grade:3,classNum:1,gradeSet:false,yearTotalWeeks:35,showSat:true,showSun:false,
+        schedule:{},vacation:null,conf:null,subjects:defSubjects(),slots:defSlots(),patterns:defPatterns(),
+        koury:defKoury(),salvage:0,salvageInfo:null});
+      if(!pkg.header.school) S.schoolName='';
+      document.getElementById('inp-school').value=S.schoolName||'';
+      _renderSalvageBanner();
+    }
+    appStarted=false;hasUnsavedChanges=false;
+    showSetupModal();
+    return;
+  }
+  // 古い控え：ファイルを開く（成功時に _afterFileOpened から取り込みが続く）
+  await loadFromFile();
+  if(window.showOpenFilePicker&&_pendingSalvage&&_pendingSalvage.pkg===pkg) _pendingSalvage=null; // キャンセル時
+}
+// 設定の用意が済んだ時点で呼ぶ（新規作成の保存後・控えを開いた後）
+function _consumePendingSalvage(srcName){
+  if(!_pendingSalvage) return false;
+  const {pkg,mode}=_pendingSalvage;
+  _pendingSalvage=null;
+  _runSalvageMerge(pkg,mode,srcName||'');
+  return true;
+}
+
+// 週に授業の入力があるか
+function _weekHasData(m,w){
+  const y=mYear(m);const wk=db[y]?.[m]?.[w];
+  if(!wk) return false;
+  return Object.entries(wk).some(([k,v])=>!k.startsWith('_')&&v&&Object.values(v).some(c=>c&&(c.s1||c.s2)));
+}
+function _cellSame(a,b){
+  const n=c=>({s1:c.s1||'',m1:c.m1||'',s2:c.s2||'',m2:c.m2||'',r:c.s2?(c.ratio1??0.5):null});
+  return JSON.stringify(n(a))===JSON.stringify(n(b));
+}
+
+// 取り込み本体
+async function _runSalvageMerge(pkg,mode,srcName){
+  const tasks=[];let tid=0;
+  const add=(type,text,extra)=>tasks.push({id:++tid,type,text,done:false,...(extra||{})});
+  const notes=[];
+  const pkgYear=+(pkg.header.year||S.year);
+  if(pkgYear!==S.year){
+    notes.push(`控えは${S.year}年度、紙は${pkgYear}年度のため、年度を${pkgYear}年度にしました（控えの週の内容は使いません）。`);
+    S.year=pkgYear;
+    document.getElementById('inp-year').querySelectorAll('option').forEach(o=>{o.selected=(+o.value===S.year);});
+  }
+  const hadBase=mode!=='new';
+  const printed=new Set();           // 紙にある週 'm-w'
+  const conflictWeeks=new Set();     // 控えと内容が違った週
+  const paperConflict=new Set();     // 紙どうしで内容が違った週
+  const written=new Map();           // 'y-m-w-slot-dk' → 値（紙どうしの照合用）
+  const unknownSubj=new Set();
+  const unknownSlots=new Set();
+  const badgeIds=new Set();
+  const regLabels=new Set(S.subjects.map(s=>s.label));
+
+  for(const pg of pkg.pages){
+    const m=pg.month,w=pg.week;
+    printed.add(`${m}-${w}`);
+    // 週の月曜日（紙の日付が既定と違えば、その日付を週に記録する）
+    const defMon=localDateStr(calcMonday(S.year,m,w));
+    const mon=_sParseIso(pg.monday)?pg.monday:defMon;
+    if(mon!==defMon) setWDate(m,w,mon);
+    const monDt=_sParseIso(mon);
+    const dateOf=dk=>{const d=new Date(monDt);d.setDate(d.getDate()+DAY_OFFSETS[dk]);return localDateStr(d);};
+    const ownerOf=dk=>{
+      const d=_sParseIso(dateOf(dk));
+      if(d.getMonth()+1===m) return {month:m,week:w};
+      return findCellLocationForDate(dateOf(dk),dk);
+    };
+    let days=(Array.isArray(pg.days)?pg.days:[]).map(_sNormDay).filter(Boolean);
+    const daysGiven=days.length>0;
+    if(!daysGiven){ // 列の情報がなければ、コマ・メモ・行事に出てくる曜日を使う
+      const set=new Set();
+      (pg.cells||[]).forEach(c=>{const d=_sNormDay(c.day);if(d)set.add(d);});
+      Object.values(pg.memos||{}).forEach(o=>Object.keys(o||{}).forEach(k=>{const d=_sNormDay(k);if(d)set.add(d);}));
+      Object.keys(pg.schedule||{}).forEach(k=>{const d=_sNormDay(k);if(d)set.add(d);});
+      days=DKEYS.filter(d=>set.has(d));
+    }
+    // 印刷されていない平日（土曜授業は学校により有無が違うため、確認の対象にしない）
+    const expect=['mon','tue','wed','thu','fri'];
+    const missDays=expect.filter(dk=>!days.includes(dk)&&_sParseIso(dateOf(dk)).getMonth()+1===m&&!isDayInactive(dateOf(dk)));
+    if(daysGiven&&missDays.length)
+      add('missingDays',`${_sWeekLabel(m,w)}：${missDays.map(d=>DAY_LABELS[d]).join('・')}曜日の列が紙にありません。入力してください。`,{m,w});
+
+    // 授業のコマ
+    for(const c of (pg.cells||[])){
+      const dk=_sNormDay(c.day);
+      const sid=_sSlotId(c.slot);
+      if(!dk){continue;}
+      if(!sid){unknownSlots.add(String(c.slot));continue;}
+      const loc=ownerOf(dk);
+      if(!loc) continue;
+      if(c.unreadable){
+        add('unreadable',`${_sWeekLabel(m,w)}：${DAY_LABELS[dk]}曜日 ${c.slot} のコマが読み取れませんでした。紙を見て入力してください。`,{m:loc.month,w:loc.week});
+        continue;
+      }
+      const s1=String(c.s1||'').trim(),s2=s1?String(c.s2||'').trim():'';
+      const v={s1,m1:s1?String(c.m1||'').trim():'',s2,m2:s2?String(c.m2||'').trim():''};
+      if(s2&&c.r1!=null&&c.r1!=='') v.ratio1=+c.r1;
+      if(pg.childBadges&&s1){
+        const mk=ids=>{const o={};CHILD_IDS.forEach(id=>o[id]=(ids||[]).includes(id));return o;};
+        v.koury1=mk(c.b1);if(s2) v.koury2=mk(c.b2);
+        (c.b1||[]).concat(c.b2||[]).forEach(id=>badgeIds.add(id));
+      }
+      [s1,s2].filter(Boolean).forEach(l=>{if(!regLabels.has(l))unknownSubj.add(l);});
+      const key=`${mYear(loc.month)}-${loc.month}-${loc.week}-${sid}-${dk}`;
+      if(written.has(key)){
+        if(!_cellSame(written.get(key),v)) paperConflict.add(`${loc.month}-${loc.week}`);
+        continue; // 先に読んだ紙を優先
+      }
+      written.set(key,v);
+      const old=getCell(loc.month,loc.week,sid,dk);
+      if(hadBase&&(old.s1||old.s2)&&!_cellSame(old,v)) conflictWeeks.add(`${loc.month}-${loc.week}`);
+      setCell(loc.month,loc.week,sid,dk,v);
+    }
+    // 日ごとのメモ
+    const memos=pg.memos||{};
+    for(const key of SALVAGE_MEMO_KEYS){
+      for(const dk of days){
+        const val=String((memos[key]||{})[dk]??'');
+        const loc=ownerOf(dk);if(!loc) continue;
+        const old=getWeekMemos(loc.month,loc.week)[key][dk]||'';
+        if(hadBase&&old&&old!==val) conflictWeeks.add(`${loc.month}-${loc.week}`);
+        setWeekMemo(loc.month,loc.week,key,val,dk);
+      }
+    }
+    // 週のメモ（週めあて・おしらせ・校内メモ）
+    const wm=pg.weekMemos||{};
+    const oldW=getWeekMemos(m,w);
+    const putW=(key,val,oldVal)=>{
+      val=String(val??'');
+      if(hadBase&&oldVal&&oldVal!==val) conflictWeeks.add(`${m}-${w}`);
+      setWeekMemo(m,w,key,val);
+    };
+    putW('weekly_aim',wm.weekly_aim,oldW.weekly_aim);
+    putW('notice',wm.notice,oldW.notice);
+    for(let i=0;i<5;i++) putW('note_'+i,(wm.notes||[])[i],oldW.notes[i]);
+    // 行事（紙の改行 → 全角スペース）
+    const sch=pg.schedule||{};
+    for(const dk of days){
+      const raw=sch[dk];
+      const val=Array.isArray(raw)?raw.map(s=>String(s).trim()).filter(Boolean).join('　'):String(raw??'').trim().replace(/\n+/g,'　');
+      const iso=dateOf(dk);
+      if(hadBase&&S.schedule[iso]&&S.schedule[iso]!==val) conflictWeeks.add(`${m}-${w}`);
+      S.schedule[iso]=val;
+    }
+    // 読み取りの注記
+    (pg.notes||[]).forEach(t=>add('unreadable',`${_sWeekLabel(m,w)}：${t}`,{m,w}));
+  }
+
+  // 紙で欠けている週（最後の印刷週まで）
+  const lastPrinted=Math.max(...pkg.pages.map(pg=>yearWeekNum(pg.month,pg.week)));
+  const missing=[],fillable=[];
+  for(const m of MONTH_ORDER){
+    for(const w of validWeeksForPlan(m)){
+      if(yearWeekNum(m,w)>lastPrinted||printed.has(`${m}-${w}`)) continue;
+      if(hadBase&&_weekHasData(m,w)) fillable.push({m,w}); else missing.push({m,w});
+    }
+  }
+  let filledFromOld=[];
+  if(fillable.length){
+    const ans=await _showSaveDialog({
+      id:'salvage-dialog-bg',color:'#5e35b1',
+      title:'🧩 紙で欠けている週を、控えの内容で補いますか？',
+      html:`紙にはないものの、${mode==='current'?'開いているデータ':'古い控え'}に入力がある週が ${fillable.length} 週あります。<br>`+
+        `<div style="margin:6px 0;padding:6px 10px;background:#f3f0fa;border-radius:5px;font-size:12px">${fillable.map(x=>_sWeekLabel(x.m,x.w)).join('、')}</div>`+
+        '補う場合は、控えの内容をそのまま使います（控えを作った後の変更は入っていません）。補わない場合、これらの週は空にして、入力が必要な週として一覧に挙げます。',
+      buttons:[{label:'控えの内容で補う',value:'fill',primary:true},{label:'補わない（空にする）',value:'clear'}]
+    });
+    if(ans==='fill'){
+      filledFromOld=fillable;
+      add('oldFilled',`控えの内容で補った週（${fillable.map(x=>_sWeekLabel(x.m,x.w)).join('、')}）が、控えの作成後に変わっていないか確認してください。`);
+    } else {
+      fillable.forEach(({m,w})=>{
+        const y=mYear(m);const wk=db[y]?.[m]?.[w];
+        if(wk) Object.keys(wk).forEach(k=>{if(k!=='_date')delete wk[k];});
+        missing.push({m,w});
+      });
+    }
+  }
+  missing.sort((a,b)=>yearWeekNum(a.m,a.w)-yearWeekNum(b.m,b.w))
+    .forEach(({m,w})=>add('missingWeek',`${_sWeekLabel(m,w)}：紙にない週です。入力してください（長期休業などで授業がない週なら「済」にしてください）。`,{m,w}));
+  conflictWeeks.forEach(k=>{const [m,w]=k.split('-').map(Number);
+    add('conflict',`${_sWeekLabel(m,w)}：控えと紙で内容が違ったため、紙の内容にしました。確認してください。`,{m,w});});
+  paperConflict.forEach(k=>{const [m,w]=k.split('-').map(Number);
+    add('conflict',`${_sWeekLabel(m,w)}：月をまたぐ週で、2枚の紙の内容が違いました。先に読んだ紙の内容にしています。確認してください。`,{m,w});});
+  if(unknownSlots.size) add('settings',`時程にないコマ（${[...unknownSlots].join('、')}）がありました。時程を設定してから、該当の週を入力してください。`,{tab:'slots'});
+  if(unknownSubj.size) add('settings',`教科設定にない教科（${[...unknownSubj].join('、')}）があります。教科設定に追加してください。`,{tab:'subjects'});
+  const activeIds=new Set(S.koury.children.filter(c=>c.active).map(c=>c.id));
+  const noChild=[...badgeIds].filter(id=>!activeIds.has(id));
+  if(noChild.length) add('settings',`交流児童（${noChild.join('・')}）の記号が紙にありますが、設定にありません。交流児童を設定してください。`,{tab:'koury'});
+  if(mode==='new'){
+    add('settings','教科ごとの計画時数（配当時数）を入力してください。',{tab:'subjects'});
+    add('settings','時程（モジュールの有無・単位）が学校の時程と合っているか確認してください。',{tab:'slots'});
+    if(!badgeIds.size) add('settings','交流児童がいる場合は、交流児童を設定してください。',{tab:'koury'});
+    add('settings','授業日の設定（祝日・休業日）と長期休業の期間を設定してください。',{tab:'conf'});
+  } else {
+    add('settings',`使った控え（${_esc(srcName||'開いていたデータ')}）の設定（教科・計画時数・時程・交流児童・授業日・長期休業）が最新か確認してください。`,{tab:'subjects'});
+  }
+
+  // 時数の照合（印刷された当週実施数 ↔ アプリの計算）
+  const verify=[];
+  for(const pg of pkg.pages){
+    const m=pg.month,w=pg.week;
+    const pc=pg.printedCounts;
+    if(!pc||typeof pc!=='object'){
+      verify.push({m,w,ok:null});
+      add('mismatch',`${_sWeekLabel(m,w)}：紙の「当週実施数」が読み取れていないため、時数を照合できませんでした。週の時数を目で確認してください。`,{m,w});
+      continue;
+    }
+    const act=calcWeek(m,w);
+    const ts=new Set([...Object.keys(act),...Object.keys(pc)]);
+    const diffs=[];
+    ts.forEach(t=>{
+      const a=act[t]||{},p=pc[t]||{};
+      const A={full:a.full||0,half:a.half||0,mod:_sR1(a.modTime),tot:_sR1(a.tot)};
+      const P={full:+p.full||0,half:+p.half||0,mod:_sR1(p.mod),tot:_sR1(p.tot)};
+      if(A.full!==P.full||A.half!==P.half||A.mod!==P.mod||A.tot!==P.tot)
+        diffs.push(`${t}（紙：フル${P.full}・½${P.half}・モ${P.mod}・計${P.tot}／復旧：フル${A.full}・½${A.half}・モ${A.mod}・計${A.tot}）`);
+    });
+    verify.push({m,w,ok:!diffs.length});
+    if(diffs.length) add('mismatch',`${_sWeekLabel(m,w)}：紙の当週実施数と一致しません。${diffs.join('、')}`,{m,w});
+  }
+
+  S.salvage=1;
+  S.salvageInfo={source:'paper',createdAt:new Date().toISOString(),settingsFrom:mode==='new'?'新規':(srcName||'開いていたデータ'),
+                 jsonName:pkg._fileName||'',pages:pkg.pages.length,tasks};
+  // 古い控え・開いていたデータには上書きしない（最初の保存は「名前を付けて保存」）
+  if(mode!=='new') fileHandle=null;
+  updateSourceNameDisplay();
+  save();
+  checkSubjectMismatch();
+  _renderSalvageBanner();
+  const first=pkg.pages[0];
+  navigateToWeek(first.month,first.week);
+
+  const okN=verify.filter(v=>v.ok===true).length,ngN=verify.filter(v=>v.ok===false).length,naN=verify.filter(v=>v.ok===null).length;
+  const ans=await _showSaveDialog({
+    id:'salvage-dialog-bg',color:'#5e35b1',
+    title:'🧩 紙の週案から取り込みました',
+    html:`取り込んだ週：<b>${pkg.pages.length} 週</b>（設定：${mode==='new'?'新規で作成':_esc(srcName||'開いていたデータ')}）<br>`+
+      `時数の照合：<b>一致 ${okN} 週</b>／<span style="color:#c62828"><b>不一致 ${ngN} 週</b></span>${naN?`／照合できず ${naN} 週`:''}<br>`+
+      (filledFromOld.length?`控えで補った週：${filledFromOld.length} 週<br>`:'')+
+      `入力が必要な週：${missing.length} 週<br>`+
+      (notes.length?`<div style="margin-top:6px;color:#e65100">${notes.map(_esc).join('<br>')}</div>`:'')+
+      `<div style="margin-top:10px">残り作業は <b>${tasks.length} 件</b>です。画面上部の「復旧作業中」から一覧を開き、1件ずつ確認して「済」にしてください。すべて済むと、正式なデータにできます。</div>`+
+      `<div style="margin-top:8px"><b>まず一度保存してください。</b>${mode!=='new'?'控えのファイルを残すため、保存は「名前を付けて保存」になります。':''}</div>`,
+    buttons:[{label:'保存する',value:'save',primary:true},{label:'残り作業の一覧を見る',value:'list'}]
+  });
+  if(ans==='save') await saveToFile();
+  else if(ans==='list') openSalvagePanel();
+}
+
+// ─── 残り作業の表示 ─────────────────────────────────────────────
+function _renderSalvageBanner(){
+  let el=document.getElementById('salvage-banner');
+  if(!_salvageActive()){if(el)el.remove();updateBannerMargin();return;}
+  const rest=S.salvageInfo.tasks.filter(t=>!t.done).length;
+  if(!el){
+    el=document.createElement('div');
+    el.id='salvage-banner';
+    el.style.cssText='position:fixed;left:0;right:0;z-index:148;background:#5e35b1;color:#fff;'+
+      'font-size:12px;font-weight:700;padding:7px 16px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.3)';
+    document.body.appendChild(el);
+  }
+  el.innerHTML=`🧩 紙の週案から復旧したデータです。復旧作業中：残り <span style="font-size:14px">${rest}</span> 件`+
+    `<button id="salvage-banner-open" style="margin-left:10px;padding:3px 10px;background:#fff;color:#5e35b1;border:none;border-radius:4px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit">一覧を開く</button>`;
+  document.getElementById('salvage-banner-open').onclick=()=>openSalvagePanel();
+  updateBannerMargin();
+}
+const SALVAGE_TYPE_LABEL={settings:'設定',mismatch:'時数の不一致',missingWeek:'紙にない週',missingDays:'紙にない曜日',
+  unreadable:'読み取れなかった箇所',conflict:'内容の違い',oldFilled:'控えで補った週'};
+const SALVAGE_TYPE_ORDER=['settings','mismatch','unreadable','conflict','missingDays','missingWeek','oldFilled'];
+function openSalvagePanel(){
+  if(!_salvageActive()) return;
+  const old=document.getElementById('salvage-panel-bg');if(old)old.remove();
+  const info=S.salvageInfo;
+  const bg=document.createElement('div');
+  bg.id='salvage-panel-bg';
+  bg.style.cssText='position:fixed;inset:0;z-index:10003;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center';
+  const groups=SALVAGE_TYPE_ORDER.map(type=>{
+    const ts=info.tasks.filter(t=>t.type===type);
+    if(!ts.length) return '';
+    return `<div style="margin:10px 0 4px;font-weight:700;color:#5e35b1">${SALVAGE_TYPE_LABEL[type]}（${ts.filter(t=>!t.done).length}／${ts.length}）</div>`+
+      ts.map(t=>`<div style="display:flex;gap:8px;align-items:flex-start;padding:5px 6px;border-bottom:1px solid #eee;${t.done?'opacity:.5':''}">
+        <label style="white-space:nowrap;cursor:pointer;font-size:12px"><input type="checkbox" data-tid="${t.id}" ${t.done?'checked':''}> 済</label>
+        <div style="flex:1;font-size:12px;line-height:1.6">${_esc(t.text)}</div>
+        ${(t.m||t.tab)?`<button data-go="${t.id}" style="white-space:nowrap;padding:3px 10px;font-size:11px;border:1px solid #5e35b1;color:#5e35b1;background:#fff;border-radius:4px;cursor:pointer;font-family:inherit">${t.tab?'設定を開く':'この週へ'}</button>`:''}
+      </div>`).join('');
+  }).join('');
+  const rest=info.tasks.filter(t=>!t.done).length;
+  bg.innerHTML=`<div style="background:#fff;border-top:6px solid #5e35b1;border-radius:8px;padding:18px 22px;max-width:760px;width:calc(100% - 40px);max-height:85vh;display:flex;flex-direction:column;box-shadow:0 6px 28px rgba(0,0,0,.4);color:#1a2d34">
+    <div style="font-weight:700;color:#5e35b1;font-size:15px">🧩 復旧作業の残り（残り ${rest} 件／全 ${info.tasks.length} 件）</div>
+    <div style="font-size:12px;color:#555;margin:6px 0 4px;line-height:1.6">
+      紙の週案から復旧したデータです（復旧日：${_esc((info.createdAt||'').slice(0,10))}・設定：${_esc(info.settingsFrom||'')}）。<br>
+      「この週へ」「設定を開く」で該当の場所に移動できます。確認・入力が終わったら「済」にしてください。すべて済むと、正式なデータにできます。
+    </div>
+    <div style="overflow:auto;flex:1;border-top:1px solid #ddd">${groups}</div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button id="salvage-panel-close" style="padding:8px 16px;border-radius:5px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit;background:#fff;color:#324851;border:1px solid #324851">閉じる</button>
+    </div></div>`;
+  document.body.appendChild(bg);
+  bg.querySelector('#salvage-panel-close').onclick=()=>bg.remove();
+  bg.querySelectorAll('input[data-tid]').forEach(cb=>cb.onchange=()=>{
+    const t=info.tasks.find(x=>x.id===+cb.dataset.tid);if(!t) return;
+    t.done=cb.checked;save();_renderSalvageBanner();
+    if(info.tasks.every(x=>x.done)){bg.remove();_askSalvageComplete();}
+    else openSalvagePanel();
+  });
+  bg.querySelectorAll('button[data-go]').forEach(b=>b.onclick=()=>{
+    const t=info.tasks.find(x=>x.id===+b.dataset.go);if(!t) return;
+    bg.remove();
+    if(t.tab){
+      curCfgTab=t.tab;
+      document.querySelectorAll('.stab').forEach(x=>x.classList.toggle('on',x.dataset.view==='cfg'));
+      showView('cfg');
+    } else navigateToWeek(t.m,t.w);
+  });
+}
+async function _askSalvageComplete(){
+  const ans=await _showSaveDialog({
+    id:'salvage-dialog-bg',color:'#5e35b1',
+    title:'🧩 復旧作業を完了して、正式なデータにしますか？',
+    html:'残り作業がすべて「済」になりました。<br>'+
+      '「正式なデータにする」を選ぶと、復旧中の印と残り作業の一覧を消します。続けて保存すると、ファイルにも反映されます。<br>'+
+      '<span style="font-size:12px;color:#555">まだ確認したいことがある場合は「まだ続ける」を選んでください。「済」のチェックはいつでも外せます。</span>',
+    buttons:[{label:'正式なデータにする',value:'yes',primary:true},{label:'まだ続ける',value:'no'}]
+  });
+  if(ans!=='yes'){openSalvagePanel();return;}
+  S.salvage=0;S.salvageInfo=null;
+  save();_renderSalvageBanner();
+  const ans2=await _showSaveDialog({
+    id:'salvage-dialog-bg',color:'#2e7d32',
+    title:'✅ 正式なデータにしました',
+    html:'<b>保存すると、ファイルにも反映されます。</b>保存しないままアプリを閉じると、次に開いたときも復旧中のデータとして案内されます。',
+    buttons:[{label:'保存する',value:'save',primary:true},{label:'あとで保存する',value:'later'}]
+  });
+  if(ans2==='save') await saveToFile();
+}
+// 復旧中のファイルを開いたときの案内
+function _showSalvageNotice(){
+  if(!_salvageActive()) return;
+  _renderSalvageBanner();
+  const info=S.salvageInfo;
+  const rest=info.tasks.filter(t=>!t.done);
+  const count=type=>rest.filter(t=>t.type===type).length;
+  const lines=SALVAGE_TYPE_ORDER.filter(t=>count(t)).map(t=>`・${SALVAGE_TYPE_LABEL[t]}：${count(t)} 件`).join('<br>');
+  _showSaveDialog({
+    id:'salvage-dialog-bg',color:'#5e35b1',
+    title:'🧩 紙の週案から復旧したデータです',
+    html:`このファイルは、印刷した週案（紙）から復旧したデータです（復旧日：${_esc((info.createdAt||'').slice(0,10))}・設定：${_esc(info.settingsFrom||'')}）。<br>`+
+      '<b>紙からは、次のものは復元できていません。</b>'+SALVAGE_NOT_RESTORABLE+
+      `<b>残り作業：${rest.length} 件</b><br>${lines||'（なし）'}<br><br>`+
+      '一覧から1件ずつ確認・入力し、「済」にしてください。すべて済むと、正式なデータにできます。',
+    buttons:[{label:'残り作業の一覧を開く',value:'list',primary:true},{label:'閉じる',value:'close'}]
+  }).then(a=>{if(a==='list')openSalvagePanel();});
 }
 
 async function loadFromFile(){
@@ -1746,7 +2225,8 @@ function applyJsonData(text,fh){
     // フィールドを先にリセットしてからJSONを適用
     S.grade=3; S.classNum=1; S.gradeSet=false;
     const hadGrade=parsed.cfg.grade!=null;
-    const keys=['year','grade','classNum','gradeSet','schoolName','cls','teacher','yearTotalWeeks','showSat','showSun','schedule','vacation','conf','subjects','slots','patterns','koury'];
+    S.salvage=0;S.salvageInfo=null; // 紙からの復旧データの印（ない＝通常のデータ）
+    const keys=['year','grade','classNum','gradeSet','schoolName','cls','teacher','yearTotalWeeks','showSat','showSun','schedule','vacation','conf','subjects','slots','patterns','koury','salvage','salvageInfo'];
     keys.forEach(k=>{if(parsed.cfg[k]!=null)S[k]=parsed.cfg[k];});
     // vacation 未設定の旧ファイルは null のまま（後方互換）
     if(!hadGrade) S.gradeSet=false; // 旧v4 JSONはgradeなし → 未設定確定
@@ -1775,6 +2255,7 @@ function applyJsonData(text,fh){
     });
     showSavedIndicator('📂 読み込み完了');
     updateSourceNameDisplay();
+    _renderSalvageBanner();
     if(!appStarted){
       // 起動時の読み込み → 必須項目チェック付きenterApp()へ
       enterApp();
@@ -1823,12 +2304,16 @@ function updateSaveStatus(){
   }
 }
 function updateBannerMargin(){
+  // 上から順に：保存未完了（赤）→ 復旧作業中（紫）→ 教科の齟齬（オレンジ）
+  let top=46;
   const riskEl=document.getElementById('save-risk-banner');
-  const riskH=riskEl?riskEl.offsetHeight||36:0;
+  if(riskEl){riskEl.style.top=top+'px';top+=riskEl.offsetHeight||36;}
+  const salEl=document.getElementById('salvage-banner');
+  if(salEl){salEl.style.top=top+'px';top+=salEl.offsetHeight||36;}
   const mb=document.getElementById('mismatch-banner');
-  mb.style.top=(46+riskH)+'px';
-  const mismatchH=mb.style.display!=='none'?36:0;
-  const total=riskH+mismatchH;
+  mb.style.top=top+'px';
+  if(mb.style.display!=='none') top+=36;
+  const total=top-46;
   document.getElementById('sembar').style.marginTop=total>0?total+'px':'';
 }
 // 必須項目の未入力チェック（学年・表示名・担任名）
@@ -3068,6 +3553,17 @@ function renderCfgApp(){
     <div id="backup-cfg"></div>
   </div>
   <div class="cfg-sec">
+    <h3>紙の週案から復旧</h3>
+    <div class="cfg-note">
+      データを失ったときに、印刷した週案（紙をPDFにしたもの）から生成AIで読み取ったデータ（復旧用JSON）を取り込みます。<br>
+      取り込んだ後、紙に印刷された「当週実施数」とアプリの計算を週ごとに照合し、欠けている週や確認が必要な箇所を「残り作業」として案内します。
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <button class="btn-save" id="btn-salvage-import" style="background:#5e35b1">🧩 復旧用データを取り込む</button>
+      ${_salvageActive()?'<button class="btn-save" id="btn-salvage-panel" style="background:#7e57c2">残り作業の一覧を開く</button>':''}
+    </div>
+  </div>
+  <div class="cfg-sec">
     <h3>アップデート</h3>
     ${browserNote}
     <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
@@ -3089,6 +3585,8 @@ function renderCfgApp(){
   </div>`;
 
   _renderBackupCfg();
+  document.getElementById('btn-salvage-import').onclick=()=>startSalvageImport();
+  document.getElementById('btn-salvage-panel')?.addEventListener('click',()=>openSalvagePanel());
   // ─ アップデートボタン ─
   document.getElementById('btn-sw-check').onclick=async()=>{
     if(!isPwa) return;
@@ -5132,6 +5630,7 @@ function showSetupModal(){
     S.koury.mode='normal';
     S.grade=3;S.classNum=1;S.gradeSet=false;
     S.cls='';S.teacher='';
+    _pendingSalvage=null; // 紙からの復旧も中止
     document.getElementById('inp-class').value='';
     document.getElementById('inp-teacher').value='';
     document.getElementById('setup-overlay').classList.remove('on');
@@ -5197,6 +5696,7 @@ async function _setupSaveAndEnter(){
   }
   _enterAppInternal();
   _showSaveToast(res);
+  _consumePendingSalvage(res&&res.name);
 }
 
 // 起動画面を抜けてメインUIへ移行（必須項目チェック済み）
@@ -6071,6 +6571,7 @@ function init(){
   // 起動画面ボタン
   document.getElementById('startup-load').onclick=()=>loadFromFile();
   document.getElementById('startup-new').onclick=()=>enterApp();
+  document.getElementById('startup-salvage').onclick=()=>startSalvageImport();
   // まず起動画面を表示（launchQueueがファイルを渡してきた場合に上書き）
   showStartupScreen();
   // ─── File Handling API：データファイルのダブルクリック起動対応 ───
