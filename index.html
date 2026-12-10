@@ -41,7 +41,7 @@ body{font-family:'Hiragino Kaku Gothic ProN','Yu Gothic UI','Meiryo',sans-serif;
 #hd h1{font-size:15px;font-weight:700;white-space:nowrap}
 .sep{opacity:.35;font-size:18px;margin:0 2px}
 .hdf{display:flex;align-items:center;gap:4px;font-size:12px}
-.hdf label{opacity:.7}
+.hdf label{opacity:.7;white-space:nowrap;flex-shrink:0}
 .hdf input,.hdf select{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.3);
   color:#fff;padding:3px 7px;border-radius:5px;font-size:12px;font-family:inherit}
 .hdf input::placeholder{color:rgba(255,255,255,.5)}
@@ -75,6 +75,8 @@ body{font-family:'Hiragino Kaku Gothic ProN','Yu Gothic UI','Meiryo',sans-serif;
 #btn-open-file:hover{background:#b3cceb!important}
 #btn-save-file{background:#ffd54f!important;color:#324851!important;border-color:#ffb300!important}
 #btn-save-file:hover{background:#ffb300!important}
+#btn-saveas-file{background:#fff3c4!important;color:#324851!important;border-color:#ffd54f!important}
+#btn-saveas-file:hover{background:#ffe082!important}
 /* ── 週ナビボタン色 ── */
 #btn-prev-week,#btn-next-week{background:rgba(255,255,255,.15)!important;color:#fff!important;border-color:rgba(255,255,255,.3)!important}
 #btn-prev-week:hover,#btn-next-week:hover{background:rgba(255,255,255,.3)!important}
@@ -580,10 +582,11 @@ table.jrt tbody td:first-child{text-align:left;font-weight:600;font-size:11px}
   <div class="hdf"><label>年度</label><select id="inp-year"></select></div>
   <div class="hdf"><input id="inp-school" placeholder="学校名を入力" maxlength="20" title="学校名（レポート出力に使用）" style="width:140px"></div>
   <div class="hdf"><label>学級</label><input id="inp-class" placeholder="例：3年2組" maxlength="12" style="width:90px"></div>
-  <div class="hdf"><label>担任</label><input id="inp-teacher" placeholder="担任名" maxlength="12"></div>
+  <div class="hdf"><label>担任</label><input id="inp-teacher" placeholder="担任名" maxlength="12" style="width:110px"></div>
   <span class="sep" style="opacity:.25">|</span>
   <button class="hd-btn" id="btn-open-file">📂 週案データを開く</button>
-  <button class="hd-btn accent" id="btn-save-file">💾 週案データを保存</button>
+  <button class="hd-btn accent" id="btn-save-file" title="上書き保存（Ctrl+S）">💾 上書き保存</button>
+  <button class="hd-btn" id="btn-saveas-file" title="名前を付けて保存（Ctrl+Shift+S）">📝 別名で保存</button>
   <button onclick="openReportModal()" id="btn-report-out" style="padding:5px 10px;background:#2e7d32;color:#fff;border:none;border-radius:5px;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap">📋 実施報告出力</button>
   <span class="sep" style="opacity:.25">|</span>
   <div id="week-nav-btns" style="display:none;align-items:center;gap:4px">
@@ -1181,36 +1184,155 @@ function makeFileName(){
   const cls=S.cls||'クラス未設定';
   return `${S.year}年度_${cls}_週案データ.sw4`;
 }
-// 常にエクスプローラを開いて保存（前回フォルダを記憶・初回はマイドキュメント）
-// 保存処理の共通ロジック（エラーをそのまま投げる）
+// ─── 保存処理 ───────────────────────────────────────────────────
+// 【重要】Chrome の showSaveFilePicker は、既存ファイルが選ばれると
+// ハンドルを返す前にそのファイルを空（0バイト）にする（仕様どおりの動作）。
+// そのため、ピッカー経由の保存で書き込みに失敗すると元ファイルは空のまま残る。
+// 対策：
+//  ・上書き保存はピッカーを使わず、保持中のハンドルへ直接書き込む
+//    （一時ファイル(.crswap)に書いてから差し替わるので、失敗しても元ファイルは残る）
+//  ・書き込み後にサイズを照合する
+//  ・ピッカー経由で失敗したら、退避用ファイルを自動ダウンロードする
+//  ・fileHandle は書き込み成功後にだけ差し替える
+let _saveBusy=false; // 保存処理の二重実行防止
+
+// 上書き保存できるハンドルを持っているか（.json から読み込んだ場合は対象外）
+function _hasOverwriteTarget(){
+  return !!(fileHandle&&typeof fileHandle.createWritable==='function'&&
+    !_loadedFromJson&&/\.sw4$/i.test(fileHandle.name||''));
+}
+// Blob をダウンロードさせる（リンクをDOMに追加し、URLの解放は遅らせる）
+function _downloadBlob(blob,name){
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');
+  a.href=url;a.download=name;a.style.display='none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(()=>{URL.revokeObjectURL(url);a.remove();},60000);
+}
+// 退避用ファイル名（例：2026年度_3年2組_週案データ_退避_20261210-1145.sw4）
+function _rescueFileName(){
+  const d=new Date(),p=n=>String(n).padStart(2,'0');
+  const stamp=`${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+  return makeFileName().replace(/\.sw4$/i,`_退避_${stamp}.sw4`);
+}
+// ハンドルへ書き込み、書き込み後のサイズを照合する（失敗時は例外）
+async function _writeAndVerify(handle,blob){
+  const writable=await handle.createWritable();
+  try{
+    await writable.write(blob);
+    await writable.close();
+  }catch(e){
+    try{await writable.abort();}catch(_){}
+    throw e;
+  }
+  let size;
+  try{
+    size=(await handle.getFile()).size;
+  }catch(e){
+    const err=new Error('書き込み後のファイルを確認できませんでした（'+e.message+'）');
+    err.name='VerifyError';throw err;
+  }
+  if(size!==blob.size){
+    const err=new Error(`書き込み後のファイルサイズが一致しません（期待 ${blob.size} バイト／実際 ${size} バイト）`);
+    err.name='VerifyError';throw err;
+  }
+}
+function _markSaved(msg){
+  hasUnsavedChanges=false;
+  updateSourceNameDisplay();
+  showSavedIndicator(msg);
+  updateSaveStatus();
+}
+
+// 名前を付けて保存（ピッカーを開く）。新規作成時の保存にも使う。エラーはそのまま投げる。
 async function _doSaveToFile(){
   const json=makeJsonData();
   const blob=new Blob([json],{type:'application/json'});
-  if(window.showSaveFilePicker){
-    const opts={
-      suggestedName:makeFileName(),
-      types:[{description:'週案データ (SW4)',accept:{'application/x-shuan':['.sw4']}}]
-    };
-    opts.startIn=fileHandle||'documents';
-    fileHandle=await window.showSaveFilePicker(opts);
-    const writable=await fileHandle.createWritable();
-    await writable.write(blob);
-    await writable.close();
-    hasUnsavedChanges=false;
-    updateSourceNameDisplay();
-    showSavedIndicator('💾 保存完了');
-    updateSaveStatus();
-  } else {
-    const url=URL.createObjectURL(blob);
-    const a=document.createElement('a');
-    a.href=url;a.download=makeFileName();a.click();
-    URL.revokeObjectURL(url);
-    hasUnsavedChanges=false;
-    showSavedIndicator('💾 ダウンロード完了');
-    updateSaveStatus();
+  if(!window.showSaveFilePicker){
+    _downloadBlob(blob,makeFileName());
+    _markSaved('💾 ダウンロード完了');
+    return true;
   }
+  const opts={
+    suggestedName:makeFileName(),
+    types:[{description:'週案データ (SW4)',accept:{'application/x-shuan':['.sw4']}}]
+  };
+  opts.startIn=fileHandle||'documents';
+  // キャンセル時は AbortError（この時点ではファイルは変更されていない）
+  const handle=await window.showSaveFilePicker(opts);
+  // ここから先で失敗すると、選んだファイルは空のまま残る → 退避ファイルを出す
+  try{
+    await _writeAndVerify(handle,blob);
+  }catch(e){
+    const rescue=_rescueFileName();
+    try{_downloadBlob(blob,rescue);}catch(_){}
+    const err=new Error(
+      '選んだファイル「'+handle.name+'」への書き込みに失敗しました。\n'+
+      '保存ダイアログで選んだファイルは、ブラウザの仕様により書き込み前に中身が空になっているため、'+
+      'このファイルは開けない状態になっている可能性があります。\n\n'+
+      'データを守るため、退避用ファイル「'+rescue+'」をダウンロードフォルダに保存しました。\n'+
+      '今後はこの退避用ファイルを開いて作業を続けてください。\n\n'+
+      'Google ドライブ・OneDrive などの同期フォルダやネットワークドライブで起きやすい現象です。'+
+      'パソコン内の「ドキュメント」などに保存し直すことをお勧めします。\n\n'+
+      '（原因：'+e.message+'）'
+    );
+    err.name='PickedFileEmptied';
+    throw err;
+  }
+  fileHandle=handle; // 書き込み成功後にだけ保存先を差し替える
+  _loadedFromJson=false;
+  _markSaved('💾 保存完了');
+  return true;
 }
-async function saveToFile(){
+
+// 上書き保存（ピッカーを使わず、保持中のハンドルへ直接書き込む）。エラーはそのまま投げる。
+async function _doOverwriteSave(){
+  const json=makeJsonData();
+  const blob=new Blob([json],{type:'application/json'});
+  let perm='prompt';
+  try{perm=await fileHandle.queryPermission({mode:'readwrite'});}catch(_){}
+  if(perm!=='granted'){
+    try{perm=await fileHandle.requestPermission({mode:'readwrite'});}catch(_){perm='denied';}
+  }
+  if(perm!=='granted'){
+    const err=new Error('ファイルへの書き込みが許可されませんでした');
+    err.name='OverwritePermission';throw err;
+  }
+  try{
+    await _writeAndVerify(fileHandle,blob);
+  }catch(e){
+    const err=new Error(e.message);
+    // 照合エラー以外は、元ファイルは差し替わっていない
+    err.name=e.name==='VerifyError'?'OverwriteVerifyFailed':'OverwriteFailed';
+    throw err;
+  }
+  _markSaved('💾 上書き保存完了');
+  return true;
+}
+
+// 保存エラーの表示（キャンセルは無言）
+function _reportSaveError(e){
+  if(!e||e.name==='AbortError') return;
+  if(e.name==='PickedFileEmptied'){
+    alert(e.message);
+    return;
+  }
+  if(e.name==='OverwriteFailed'||e.name==='OverwriteVerifyFailed'){
+    const head=e.name==='OverwriteFailed'
+      ?'上書き保存に失敗しました。元のファイルは変更されていません（今回の変更は保存されていません）。'
+      :'上書き保存の確認でファイルの内容が一致しませんでした。ファイルが正しく保存されていない可能性があります。';
+    if(confirm(head+'\n\n（原因：'+e.message+'）\n\n'+
+      '念のため、現在のデータを退避用ファイルとしてダウンロードフォルダに保存しますか？')){
+      try{_downloadBlob(new Blob([makeJsonData()],{type:'application/json'}),_rescueFileName());}catch(_){}
+    }
+    return;
+  }
+  alert('保存に失敗しました：'+e.message);
+}
+
+// 名前を付けて保存（成否を返す）
+async function _saveAsCore(){
   if(_loadedFromJson){
     alert(
       '読み込んだファイルは JSON 形式（.json）です。\n\n'+
@@ -1218,22 +1340,48 @@ async function saveToFile(){
       'ファイルが2つになりますので、今後は更新日時が新しい SW4 ファイルを使用してください。\n\n'+
       '※ファイルの拡張子が表示されていない場合は、ファイル名やアイコンで区別してください。'
     );
-    _loadedFromJson=false;
   }
   try{
-    await _doSaveToFile();
+    return await _doSaveToFile();
   }catch(e){
-    if(e.name!=='AbortError') alert('保存に失敗しました：'+e.message);
+    _reportSaveError(e);
+    return false;
   }
 }
-async function saveAsNewFile(){
-  await saveToFile(); // saveToFileが常にピッカーを開くので同じ動作
+// 上書き保存（Ctrl+S・💾ボタン）。上書き先がなければ「名前を付けて保存」になる。成否を返す。
+async function saveToFile(){
+  if(_saveBusy) return false;
+  _saveBusy=true;
+  try{
+    if(_hasOverwriteTarget()){
+      try{
+        return await _doOverwriteSave();
+      }catch(e){
+        // 書き込み許可が得られなかった場合は「名前を付けて保存」に切り替える
+        if(e.name==='OverwritePermission') return await _saveAsCore();
+        _reportSaveError(e);
+        return false;
+      }
+    }
+    return await _saveAsCore();
+  }finally{
+    _saveBusy=false;
+  }
 }
-// 必須項目設定後：保存→読み戻し
+// 名前を付けて保存（Ctrl+Shift+S・📝ボタン）。成否を返す。
+async function saveAsNewFile(){
+  if(_saveBusy) return false;
+  _saveBusy=true;
+  try{
+    return await _saveAsCore();
+  }finally{
+    _saveBusy=false;
+  }
+}
+// 必須項目設定後：保存→読み戻し（保存に成功したときだけ読み戻す）
 async function saveAndReload(){
-  await saveToFile();
-  // 保存成功後（fileHandleあり）に読み戻してアプリ状態をJSONと完全一致させる
-  if(fileHandle){
+  const ok=await saveToFile();
+  if(ok&&fileHandle){
     try{
       const file=await fileHandle.getFile();
       const text=await file.text();
@@ -1423,17 +1571,20 @@ function hideMismatchBanner(){
   updateSaveButtonState();
 }
 function updateSaveButtonState(){
-  const btn=document.getElementById('btn-save-file');
-  if(!btn) return;
-  if(mismatchActive){
-    btn.disabled=true;
-    btn.style.opacity='.4';
-    btn.title='週案データと教科設定の齟齬を解消してから保存してください';
-  } else {
-    btn.disabled=false;
-    btn.style.opacity='';
-    btn.title='';
-  }
+  const defTitle={'btn-save-file':'上書き保存（Ctrl+S）','btn-saveas-file':'名前を付けて保存（Ctrl+Shift+S）'};
+  ['btn-save-file','btn-saveas-file'].forEach(id=>{
+    const btn=document.getElementById(id);
+    if(!btn) return;
+    if(mismatchActive){
+      btn.disabled=true;
+      btn.style.opacity='.4';
+      btn.title='週案データと教科設定の齟齬を解消してから保存してください';
+    } else {
+      btn.disabled=false;
+      btn.style.opacity='';
+      btn.title=defTitle[id];
+    }
+  });
 }
 // 月曜日付の計算（日曜アンカー方式）
 // 「その月の1日を含む週の日曜日」を第1週の起点とし、
@@ -4709,6 +4860,9 @@ async function _setupSaveAndEnter(){
   }catch(e){
     if(e.name==='AbortError'){
       msgText.textContent='保存をキャンセルしました。データを保護するために保存してから開始することをお勧めします。';
+    } else if(e.name==='PickedFileEmptied'){
+      alert(e.message);
+      msgText.textContent='選んだファイルへの書き込みに失敗しました。退避用ファイルをダウンロードフォルダに保存しました。保存先をパソコン内の「ドキュメント」などに変えて、もう一度保存してください。';
     } else {
       msgText.textContent='保存に失敗しました：'+e.message;
     }
@@ -5507,6 +5661,7 @@ function init(){
   document.getElementById('inp-teacher').oninput=e=>{S.teacher=e.target.value;save();};
   // ヘッダーボタン
   document.getElementById('btn-save-file').onclick=()=>saveToFile();
+  document.getElementById('btn-saveas-file').onclick=()=>saveAsNewFile();
   document.getElementById('btn-open-file').onclick=()=>loadFromFile();
   document.getElementById('btn-print').onclick=()=>printWeek();
   document.getElementById('btn-print-student').onclick=()=>printForStudents();
@@ -5568,7 +5723,10 @@ function init(){
   document.addEventListener('keydown',e=>{
     if(e.key==='Escape')closeModal();
     if(e.key==='Enter'&&!e.shiftKey&&document.getElementById('modal-bg').classList.contains('on')){e.preventDefault();saveModal();}
-    if((e.ctrlKey||e.metaKey)&&e.key==='s'){e.preventDefault();saveToFile();}
+    if((e.ctrlKey||e.metaKey)&&(e.key==='s'||e.key==='S')){
+      e.preventDefault();
+      if(e.shiftKey) saveAsNewFile(); else saveToFile();
+    }
     if(e.key==='Shift') window._scheduleShiftDown=true;
   });
   // Shiftキー状態追跡（行事予定スケジュール表の範囲選択用・init()で一度だけ登録）
