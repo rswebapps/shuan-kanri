@@ -37,7 +37,7 @@ body{font-family:'Hiragino Kaku Gothic ProN','Yu Gothic UI','Meiryo',sans-serif;
   user-select:none;-webkit-user-select:none}
 /* HEADER */
 #hd{background:var(--blue);color:#fff;padding:0 14px;height:46px;display:flex;
-  align-items:center;gap:10px;flex-shrink:0;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+  align-items:center;gap:8px;flex-shrink:0;box-shadow:0 2px 8px rgba(0,0,0,.25)}
 #hd h1{font-size:15px;font-weight:700;white-space:nowrap}
 .sep{opacity:.35;font-size:18px;margin:0 2px}
 .hdf{display:flex;align-items:center;gap:4px;font-size:12px}
@@ -46,12 +46,17 @@ body{font-family:'Hiragino Kaku Gothic ProN','Yu Gothic UI','Meiryo',sans-serif;
   color:#fff;padding:3px 7px;border-radius:5px;font-size:12px;font-family:inherit}
 .hdf input::placeholder{color:rgba(255,255,255,.5)}
 .hdf select option{color:#333;background:#fff}
-#hd-today{font-size:11px;opacity:.7}
-#hd-saved{font-size:11px;background:rgba(255,255,255,.2);padding:2px 8px;border-radius:10px;display:none}
+/* 状態表示（学期タブの行の右側） */
+#sem-status{margin-left:auto;align-self:center;display:flex;align-items:center;gap:10px;min-width:0;padding-left:12px}
+#hd-today{font-size:11px;color:var(--muted);white-space:nowrap;flex-shrink:0}
+#hd-source{font-size:11px;color:var(--muted);white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis;min-width:0}
+/* 一時表示：ヘッダーのすぐ下・右寄せに重ねる */
+#hd-saved{position:fixed;top:52px;right:16px;z-index:160;font-size:12px;font-weight:700;background:#324851;color:#fff;
+  padding:4px 14px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.3);display:none;white-space:nowrap}
 /* 保存状態インジケーター */
 #hd-json-status{font-size:10px;padding:2px 8px;border-radius:10px;white-space:nowrap;cursor:default;display:none}
-#hd-json-status.saved{background:rgba(255,255,255,.15);color:rgba(255,255,255,.85)}
-#hd-json-status.unsaved{background:rgba(220,50,50,.55);color:#fff;font-weight:700;animation:blink 1.5s infinite}
+#hd-json-status.saved{background:#e8f5e9;color:#2e7d32}
+#hd-json-status.unsaved{background:#c62828;color:#fff;font-weight:700;animation:blink 1.5s infinite}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:.6}}
 /* 学校名未入力警告 */
 #inp-school.warn{background:rgba(220,50,50,.55)!important;color:#fff!important;border-color:rgba(255,100,100,.7)!important;animation:blink 1.5s infinite}
@@ -537,7 +542,7 @@ table.jrt tbody td:first-child{text-align:left;font-weight:600;font-size:11px}
 #setup-ok.ready:hover{background:#155fa0}
 /* PWAステータスインジケーター（セムバー右端） */
 #hd-pwa-status{font-size:11px;font-weight:700;padding:3px 10px;border-radius:10px;
-  white-space:nowrap;cursor:default;display:none;margin-left:auto;align-self:center;
+  white-space:nowrap;cursor:default;display:none;margin-left:10px;align-self:center;
   transition:background .2s}
 #hd-pwa-status.browser{display:block;background:#f0f2f6;color:var(--muted)}
 #hd-pwa-status.ok{display:block;background:#e8f5e9;color:#2e7d32}
@@ -580,7 +585,7 @@ table.jrt tbody td:first-child{text-align:left;font-weight:600;font-size:11px}
   <h1>📋 週案管理</h1>
   <span class="sep">|</span>
   <div class="hdf"><label>年度</label><select id="inp-year"></select></div>
-  <div class="hdf"><input id="inp-school" placeholder="学校名を入力" maxlength="20" title="学校名（レポート出力に使用）" style="width:140px"></div>
+  <div class="hdf"><input id="inp-school" placeholder="学校名を入力" maxlength="20" title="学校名（レポート出力に使用）" style="width:120px"></div>
   <div class="hdf"><label>学級</label><input id="inp-class" placeholder="例：3年2組" maxlength="12" style="width:90px"></div>
   <div class="hdf"><label>担任</label><input id="inp-teacher" placeholder="担任名" maxlength="12" style="width:110px"></div>
   <span class="sep" style="opacity:.25">|</span>
@@ -595,11 +600,9 @@ table.jrt tbody td:first-child{text-align:left;font-weight:600;font-size:11px}
     <button class="hd-btn" id="btn-next-week">週▶</button>
   </div>
 
-  <span id="hd-saved">保存済み ✓</span>
-  <span id="hd-source" style="font-size:10px;opacity:.65;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis" title=""></span>
-  <span id="hd-json-status"></span>
-  <span id="hd-today" style="margin-left:auto;white-space:nowrap;flex-shrink:0"></span>
 </div>
+<!-- 一時表示（保存済み・読み込み完了など）：ヘッダーのすぐ下に重ねて表示 -->
+<span id="hd-saved">保存済み ✓</span>
 <div id="mismatch-banner" style="display:none">
   <span id="mismatch-banner-msg"></span>
   <button class="mb-reload" id="mb-reload">最終保存ファイルを再読込</button>
@@ -631,6 +634,11 @@ table.jrt tbody td:first-child{text-align:left;font-weight:600;font-size:11px}
   <div class="stab" data-sem="2" data-view="sem">2学期（9〜12月）</div>
   <div class="stab" data-sem="3" data-view="sem">3学期（1〜3月）</div>
   <div class="stab" data-sem="year" data-view="year">📊 集計</div>
+  <div id="sem-status">
+    <span id="hd-source" title=""></span>
+    <span id="hd-json-status"></span>
+    <span id="hd-today"></span>
+  </div>
   <span id="hd-pwa-status"></span>
 </div>
 
@@ -2294,7 +2302,7 @@ function updateSaveStatus(){
   const el=document.getElementById('hd-json-status');
   if(!el) return;
   if(!appStarted){el.style.display='none';return;}
-  el.style.display='';
+  el.style.display='inline-block'; // CSSの既定が非表示のため、明示的に表示する
   if(hasUnsavedChanges){
     el.className='unsaved';
     el.textContent='⚠ 保存してください';
