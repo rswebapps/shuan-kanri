@@ -1200,7 +1200,7 @@ let _saveRisk=false;  // 保存先ファイルが異常に書き換わった状�
 // 上書き保存できるハンドルを持っているか（.json から読み込んだ場合は対象外）
 function _hasOverwriteTarget(){
   return !!(fileHandle&&typeof fileHandle.createWritable==='function'&&
-    !_loadedFromJson&&/\.sw4$/i.test(fileHandle.name||''));
+    !_loadedFromJson&&/\.sw4$/i.test(fileHandle.name||'')&&!_isBackupName(fileHandle.name));
 }
 // Blob をダウンロードさせる（リンクをDOMに追加し、URLの解放は遅らせる）
 function _downloadBlob(blob,name){
@@ -1347,19 +1347,20 @@ function _showSaveToast(res){
   setTimeout(()=>{if(el.isConnected)el.remove();},6000);
 }
 // 失敗：選択肢付きダイアログ。押されたボタンの value を返す。
-function _showSaveDialog({title,html,buttons}){
+function _showSaveDialog({title,html,buttons,id,color}){
+  id=id||'save-dialog-bg';color=color||'#c62828';
   return new Promise(resolve=>{
-    const old=document.getElementById('save-dialog-bg');
+    const old=document.getElementById(id);
     if(old) old.remove();
     const bg=document.createElement('div');
-    bg.id='save-dialog-bg';
+    bg.id=id;
     bg.style.cssText='position:fixed;inset:0;z-index:10002;background:rgba(0,0,0,.45);'+
       'display:flex;align-items:center;justify-content:center';
     const box=document.createElement('div');
-    box.style.cssText='background:#fff;border-top:6px solid #c62828;border-radius:8px;padding:20px 24px;'+
+    box.style.cssText='background:#fff;border-top:6px solid '+color+';border-radius:8px;padding:20px 24px;'+
       'max-width:560px;width:calc(100% - 40px);box-shadow:0 6px 28px rgba(0,0,0,.4);'+
       'font-size:13px;line-height:1.75;color:#1a2d34';
-    box.innerHTML=`<div style="font-weight:700;color:#c62828;font-size:15px;margin-bottom:10px">${title}</div>
+    box.innerHTML=`<div style="font-weight:700;color:${color};font-size:15px;margin-bottom:10px">${title}</div>
       <div style="margin-bottom:16px">${html}</div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end"></div>`;
     const row=box.lastElementChild;
@@ -1519,6 +1520,186 @@ async function saveAndReload(){
     }catch(e){}
   }
 }
+// ─── 起動時バックアップ ─────────────────────────────────────────
+// 読み込みに成功したファイルの中身を、利用者が選んだバックアップ用フォルダに
+// 「元のファイル名_起動時バックアップ.sw4」として上書き保存する（ファイルごとに1世代）。
+// ・読み込みに失敗したファイル（0KBなど）では作らない
+// ・バックアップ用フォルダの場所（ハンドル）だけをブラウザ内(IndexedDB)に記録する。週案データ自体は記録しない。
+const BACKUP_SUFFIX='_起動時バックアップ';
+function _isBackupName(name){return new RegExp(BACKUP_SUFFIX+'\\.sw4$','i').test(name||'');}
+function _backupNameFor(name){return String(name||'週案データ').replace(/\.(sw4|json)$/i,'')+BACKUP_SUFFIX+'.sw4';}
+function _backupSupported(){return typeof window.showDirectoryPicker==='function'&&'indexedDB' in window;}
+
+// IndexedDB（バックアップ用フォルダのハンドルだけを保存）
+function _kvOpen(){
+  return new Promise((res,rej)=>{
+    const rq=indexedDB.open('shuan-settings',1);
+    rq.onupgradeneeded=()=>rq.result.createObjectStore('kv');
+    rq.onsuccess=()=>res(rq.result);
+    rq.onerror=()=>rej(rq.error);
+  });
+}
+async function _kvGet(key){
+  const db_=await _kvOpen();
+  return new Promise((res,rej)=>{
+    const rq=db_.transaction('kv').objectStore('kv').get(key);
+    rq.onsuccess=()=>{res(rq.result);db_.close();};
+    rq.onerror=()=>{rej(rq.error);db_.close();};
+  });
+}
+async function _kvSet(key,val){
+  const db_=await _kvOpen();
+  return new Promise((res,rej)=>{
+    const tx=db_.transaction('kv','readwrite');
+    if(val===undefined) tx.objectStore('kv').delete(key); else tx.objectStore('kv').put(val,key);
+    tx.oncomplete=()=>{res();db_.close();};
+    tx.onerror=()=>{rej(tx.error);db_.close();};
+  });
+}
+async function _getBackupDir(){try{return await _kvGet('backupDir')||null;}catch(_){return null;}}
+
+// バックアップ用フォルダを選ぶ（キャンセル時は null）
+async function _chooseBackupDir(){
+  let dir;
+  try{
+    dir=await window.showDirectoryPicker({id:'shuan-backup',mode:'readwrite',startIn:'documents'});
+  }catch(e){
+    if(e.name==='AbortError') return null;
+    alert('フォルダを選べませんでした：'+e.message);
+    return null;
+  }
+  await _kvSet('backupDir',dir);
+  return dir;
+}
+
+// 青系のお知らせ（自動で消える）
+function _showInfoToast(html,color){
+  let el=document.getElementById('save-toast');
+  if(el) el.remove();
+  el=document.createElement('div');
+  el.id='save-toast';
+  el.style.cssText='position:fixed;right:18px;bottom:18px;z-index:10001;max-width:460px;'+
+    `background:#fff;border-left:6px solid ${color||'#1565c0'};border-radius:8px;padding:14px 18px;`+
+    'box-shadow:0 4px 20px rgba(0,0,0,.3);font-size:13px;line-height:1.7;color:#1a2d34;cursor:pointer';
+  el.innerHTML=html;
+  document.body.appendChild(el);
+  el.onclick=()=>el.remove();
+  setTimeout(()=>{if(el.isConnected)el.remove();},6000);
+}
+
+// 読み込みに成功したファイルについて、起動時バックアップを作る
+async function _makeStartupBackup(text,srcName){
+  if(!_backupSupported()) return;
+  if(_isBackupName(srcName)) return; // バックアップ自体を開いた場合は作らない
+  let dir=await _getBackupDir();
+  if(!dir){
+    const ans=await _showSaveDialog({
+      id:'backup-dialog-bg',color:'#1565c0',
+      title:'🗂 起動時バックアップの保存先を選んでください',
+      html:'保存のトラブルに備えて、開いたファイルの中身を「起動時バックアップ」として別のフォルダに控えておきます。<br>'+
+        '・控えは、開いたファイルごとに1つだけ作り、開くたびに同じ名前で上書きします（増えません）。<br>'+
+        '・控えのファイル名は「元のファイル名'+BACKUP_SUFFIX+'.sw4」です。<br>'+
+        '・困ったときは「週案データを開く」でこの控えを開けば、そのファイルを開いた時点の状態に戻せます。<br>'+
+        '<b>保存先には、パソコン内のフォルダ（例：ドキュメントの中に作った「週案バックアップ」）をお勧めします。</b><br>'+
+        '<span style="font-size:12px;color:#555">保存先は「設定」→「📱 アプリ管理」で、あとから変更できます。</span>',
+      buttons:[{label:'保存先のフォルダを選ぶ',value:'choose',primary:true},{label:'今回はしない',value:'skip'}]
+    });
+    if(ans!=='choose') return;
+    dir=await _chooseBackupDir();
+    if(!dir) return;
+  }
+  // 書き込み許可（インストール版で「毎回許可」を選んでいれば聞かれない）
+  let perm='prompt';
+  try{perm=await dir.queryPermission({mode:'readwrite'});}catch(_){}
+  if(perm!=='granted'){
+    const ans=await _showSaveDialog({
+      id:'backup-dialog-bg',color:'#1565c0',
+      title:'🗂 起動時バックアップを作ります',
+      html:`開いたファイルの控えを、バックアップ用フォルダ「<b>${_esc(dir.name)}</b>」に保存します。<br>`+
+        '続けてブラウザが書き込みの許可を求めますので、許可してください。<br>'+
+        '<span style="font-size:12px;color:#555">インストールしたアプリ版では「毎回許可する」を選ぶと、次回から聞かれなくなります。</span>',
+      buttons:[{label:'許可する',value:'ok',primary:true},{label:'今回はしない',value:'skip'}]
+    });
+    if(ans!=='ok') return;
+    try{perm=await dir.requestPermission({mode:'readwrite'});}catch(_){perm='denied';}
+    if(perm!=='granted'){
+      _showBackupFailure(dir,'フォルダへの書き込みが許可されませんでした',text,srcName);
+      return;
+    }
+  }
+  const bname=_backupNameFor(srcName);
+  try{
+    const fh=await dir.getFileHandle(bname,{create:true});
+    const res=await _writeAndVerify(fh,text);
+    _showInfoToast(
+      `<div style="font-weight:700;color:#1565c0;font-size:14px;margin-bottom:4px">🗂 起動時バックアップを作成しました</div>
+       <div style="margin-bottom:6px">開いたファイルと同じ内容であることを確認しました。</div>
+       <div>保存先フォルダ：${_esc(dir.name)}</div>
+       <div>ファイル：${_esc(bname)}</div>
+       <div>サイズ：${_fmtSize(res.size)}</div>`);
+  }catch(e){
+    _showBackupFailure(dir,e.message,text,srcName);
+  }
+}
+async function _showBackupFailure(dir,msg,text,srcName){
+  const ans=await _showSaveDialog({
+    id:'backup-dialog-bg',color:'#e65100',
+    title:'⚠ 起動時バックアップを作れませんでした',
+    html:'・開いたファイルはそのまま使えます。作業も続けられます。<br>'+
+      '・ただし、今回は起動時バックアップがありません。前回までの控えがあれば、それはそのまま残っています。<br>'+
+      '・バックアップ用フォルダが移動・削除されたり、同期フォルダやネットワーク上にあったりすると起きることがあります。'+
+      `<div style="margin-top:8px;font-size:11px;color:#777">（保存先フォルダ：${_esc(dir?dir.name:'不明')}／原因：${_esc(msg)}）</div>`,
+    buttons:[{label:'保存先を選び直して作る',value:'choose',primary:true},{label:'閉じる',value:'close'}]
+  });
+  if(ans!=='choose') return;
+  const nd=await _chooseBackupDir();
+  if(nd) await _makeStartupBackup(text,srcName);
+}
+// 読み込み成功後に呼ぶ（バックアップ自体を開いた場合は案内を出す）
+function _afterFileOpened(text,srcName){
+  if(_isBackupName(srcName)){
+    _showSaveDialog({
+      id:'backup-dialog-bg',color:'#1565c0',
+      title:'🗂 起動時バックアップを開きました',
+      html:'このファイルは、別のファイルを開いた時点の状態を控えた「起動時バックアップ」です。<br>'+
+        '・控えを守るため、このファイルには上書き保存しません。保存すると「名前を付けて保存」になります。<br>'+
+        '・元に戻したい場合は、保存するときに<b>元のファイル（名前に「'+BACKUP_SUFFIX+'」が付いていないもの）</b>を選んでください。',
+      buttons:[{label:'わかりました',value:'ok',primary:true}]
+    });
+    return;
+  }
+  _makeStartupBackup(text,srcName);
+}
+// 設定画面（アプリ管理）のバックアップ欄
+async function _renderBackupCfg(){
+  const box=document.getElementById('backup-cfg');
+  if(!box) return;
+  if(!_backupSupported()){
+    box.innerHTML='<div class="cfg-note" style="color:#e65100">⚠ このブラウザでは起動時バックアップを使えません（Chrome または Edge で利用できます）。</div>';
+    return;
+  }
+  const dir=await _getBackupDir();
+  box.innerHTML=`
+    <div class="cfg-note">
+      ファイルを開くたびに、その中身を「元のファイル名${BACKUP_SUFFIX}.sw4」としてバックアップ用フォルダに控えます（ファイルごとに1つ・同じ名前で上書き）。<br>
+      読み込みに失敗したファイル（0KBなど）では作りません。
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <span style="font-size:13px">保存先フォルダ：<b>${dir?_esc(dir.name):'未設定'}</b></span>
+      <button class="btn-save" id="btn-backup-choose" style="background:var(--blue)">📁 ${dir?'保存先を変更する':'保存先を選ぶ'}</button>
+      ${dir?'<button class="btn-save" id="btn-backup-clear" style="background:#757575">設定を解除する</button>':''}
+    </div>`;
+  document.getElementById('btn-backup-choose').onclick=async()=>{
+    if(await _chooseBackupDir()) _renderBackupCfg();
+  };
+  const clr=document.getElementById('btn-backup-clear');
+  if(clr) clr.onclick=async()=>{
+    if(!confirm('起動時バックアップの保存先の設定を解除します。\n（すでに作られたバックアップのファイルは消えません）\n\n次にファイルを開いたときに、保存先をあらためて尋ねます。')) return;
+    await _kvSet('backupDir',undefined);
+    _renderBackupCfg();
+  };
+}
+
 async function loadFromFile(){
   if(window.showOpenFilePicker){
     try{
@@ -1531,7 +1712,7 @@ async function loadFromFile(){
       const file=await fh.getFile();
       const text=await file.text();
       _checkJsonToSw4Migration(file.name);
-      applyJsonData(text,fh);
+      if(applyJsonData(text,fh)) _afterFileOpened(text,file.name);
     }catch(e){
       if(e.name!=='AbortError') alert('ファイルを開けませんでした：'+e.message);
     }
@@ -1606,8 +1787,10 @@ function applyJsonData(text,fh){
       if(at)at.classList.add('on');
       showView('sem');setSem(curSem);
     }
+    return true;
   }catch(e){
     alert('読み込みに失敗しました：'+e.message);
+    return false;
   }
 }
 function updateSourceNameDisplay(){
@@ -2881,6 +3064,10 @@ function renderCfgApp(){
 
   document.getElementById('cfg-body').innerHTML=`
   <div class="cfg-sec">
+    <h3>起動時バックアップ</h3>
+    <div id="backup-cfg"></div>
+  </div>
+  <div class="cfg-sec">
     <h3>アップデート</h3>
     ${browserNote}
     <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
@@ -2901,6 +3088,7 @@ function renderCfgApp(){
     <button class="btn-save" id="btn-sw-uninstall" style="background:#c62828" ${!isPwa?'disabled style="background:#c62828;opacity:.4"':''}>🗑 アンインストール</button>
   </div>`;
 
+  _renderBackupCfg();
   // ─ アップデートボタン ─
   document.getElementById('btn-sw-check').onclick=async()=>{
     if(!isPwa) return;
@@ -5893,7 +6081,8 @@ function init(){
         const fh=launchParams.files[0];
         const file=await fh.getFile();
         const text=await file.text();
-        applyJsonData(text,fh); // 成功時はapplyJsonData内でenterApp()が呼ばれる
+        // 成功時はapplyJsonData内でenterApp()が呼ばれる
+        if(applyJsonData(text,fh)) _afterFileOpened(text,fh.name);
       }catch(e){
         console.warn('File Handling API error:',e);
         // 失敗時は起動画面のまま
