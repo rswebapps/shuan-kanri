@@ -1194,7 +1194,8 @@ function makeFileName(){
 //  ・書き込み後にサイズを照合する
 //  ・ピッカー経由で失敗したら、退避用ファイルを自動ダウンロードする
 //  ・fileHandle は書き込み成功後にだけ差し替える
-let _saveBusy=false; // 保存処理の二重実行防止
+let _saveBusy=false;  // 保存処理の二重実行防止
+let _saveRisk=false;  // 保存先ファイルが異常に書き換わった状態（正しいデータはアプリ内にだけある）
 
 // 上書き保存できるハンドルを持っているか（.json から読み込んだ場合は対象外）
 function _hasOverwriteTarget(){
@@ -1210,14 +1211,33 @@ function _downloadBlob(blob,name){
   a.click();
   setTimeout(()=>{URL.revokeObjectURL(url);a.remove();},60000);
 }
-// 退避用ファイル名（例：2026年度_3年2組_週案データ_退避_20261210-1145.sw4）
+// 退避用ファイル名（例：2026年度_3年2組_週案データ_退避_20261210-120530.sw4）
 function _rescueFileName(){
   const d=new Date(),p=n=>String(n).padStart(2,'0');
-  const stamp=`${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+  const stamp=`${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
   return makeFileName().replace(/\.sw4$/i,`_退避_${stamp}.sw4`);
 }
-// ハンドルへ書き込み、書き込み後のサイズを照合する（失敗時は例外）
-async function _writeAndVerify(handle,blob){
+// 現在のアプリ内データを退避用ファイルとしてダウンロードし、ファイル名を返す
+function _downloadRescue(json){
+  const name=_rescueFileName();
+  try{_downloadBlob(new Blob([json],{type:'application/json'}),name);}catch(_){return null;}
+  return name;
+}
+function _fmtSize(bytes){
+  const kb=bytes/1024;
+  const kbs=kb<10?kb.toFixed(1):Math.round(kb).toLocaleString('ja-JP');
+  return `${kbs} KB（${bytes.toLocaleString('ja-JP')} バイト）`;
+}
+function _fmtTime(d){
+  const p=n=>String(n).padStart(2,'0');
+  return `${d.getMonth()+1}月${d.getDate()}日 ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function _esc(t){return String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+// ハンドルへ書き込み、読み戻して中身全体が一致するかを確認する
+// 失敗時：書き込み自体の失敗はそのままの例外、照合の失敗は name='VerifyError'
+async function _writeAndVerify(handle,json){
+  const blob=new Blob([json],{type:'application/json'});
   const writable=await handle.createWritable();
   try{
     await writable.write(blob);
@@ -1226,33 +1246,29 @@ async function _writeAndVerify(handle,blob){
     try{await writable.abort();}catch(_){}
     throw e;
   }
-  let size;
+  let file,text;
   try{
-    size=(await handle.getFile()).size;
+    file=await handle.getFile();
+    text=await file.text();
   }catch(e){
-    const err=new Error('書き込み後のファイルを確認できませんでした（'+e.message+'）');
-    err.name='VerifyError';throw err;
+    const err=new Error('保存したファイルを読み戻せませんでした（'+e.message+'）');
+    err.name='VerifyError';err.expected=blob.size;err.actual=null;throw err;
   }
-  if(size!==blob.size){
-    const err=new Error(`書き込み後のファイルサイズが一致しません（期待 ${blob.size} バイト／実際 ${size} バイト）`);
-    err.name='VerifyError';throw err;
+  if(file.size!==blob.size||text!==json){
+    const err=new Error('保存したファイルの内容が一致しません');
+    err.name='VerifyError';err.expected=blob.size;err.actual=file.size;throw err;
   }
-}
-function _markSaved(msg){
-  hasUnsavedChanges=false;
-  updateSourceNameDisplay();
-  showSavedIndicator(msg);
-  updateSaveStatus();
+  return {name:handle.name,size:blob.size,at:new Date(),verified:true};
 }
 
-// 名前を付けて保存（ピッカーを開く）。新規作成時の保存にも使う。エラーはそのまま投げる。
+// 名前を付けて保存（ピッカーを開く）。新規作成時の保存にも使う。
+// 成功時は結果を返し、失敗時は例外を投げる（キャンセルは AbortError）。
 async function _doSaveToFile(){
   const json=makeJsonData();
-  const blob=new Blob([json],{type:'application/json'});
   if(!window.showSaveFilePicker){
+    const blob=new Blob([json],{type:'application/json'});
     _downloadBlob(blob,makeFileName());
-    _markSaved('💾 ダウンロード完了');
-    return true;
+    return {name:makeFileName(),size:blob.size,at:new Date(),verified:false};
   }
   const opts={
     suggestedName:makeFileName(),
@@ -1261,35 +1277,25 @@ async function _doSaveToFile(){
   opts.startIn=fileHandle||'documents';
   // キャンセル時は AbortError（この時点ではファイルは変更されていない）
   const handle=await window.showSaveFilePicker(opts);
-  // ここから先で失敗すると、選んだファイルは空のまま残る → 退避ファイルを出す
+  // ここから先で失敗すると、選んだファイルは空または不完全なまま残る → 退避ファイルを必ず作る
+  let res;
   try{
-    await _writeAndVerify(handle,blob);
+    res=await _writeAndVerify(handle,json);
   }catch(e){
-    const rescue=_rescueFileName();
-    try{_downloadBlob(blob,rescue);}catch(_){}
-    const err=new Error(
-      '選んだファイル「'+handle.name+'」への書き込みに失敗しました。\n'+
-      '保存ダイアログで選んだファイルは、ブラウザの仕様により書き込み前に中身が空になっているため、'+
-      'このファイルは開けない状態になっている可能性があります。\n\n'+
-      'データを守るため、退避用ファイル「'+rescue+'」をダウンロードフォルダに保存しました。\n'+
-      '今後はこの退避用ファイルを開いて作業を続けてください。\n\n'+
-      'Google ドライブ・OneDrive などの同期フォルダやネットワークドライブで起きやすい現象です。'+
-      'パソコン内の「ドキュメント」などに保存し直すことをお勧めします。\n\n'+
-      '（原因：'+e.message+'）'
-    );
-    err.name='PickedFileEmptied';
+    const err=new Error(e.message);
+    err.name='PickedFileFailed';
+    err.fileName=handle.name;
+    err.rescue=_downloadRescue(json);
     throw err;
   }
-  fileHandle=handle; // 書き込み成功後にだけ保存先を差し替える
+  fileHandle=handle; // 書き込みと確認に成功した後にだけ保存先を差し替える
   _loadedFromJson=false;
-  _markSaved('💾 保存完了');
-  return true;
+  return res;
 }
 
-// 上書き保存（ピッカーを使わず、保持中のハンドルへ直接書き込む）。エラーはそのまま投げる。
+// 上書き保存（ピッカーを使わず、保持中のハンドルへ直接書き込む）。
 async function _doOverwriteSave(){
   const json=makeJsonData();
-  const blob=new Blob([json],{type:'application/json'});
   let perm='prompt';
   try{perm=await fileHandle.queryPermission({mode:'readwrite'});}catch(_){}
   if(perm!=='granted'){
@@ -1300,84 +1306,208 @@ async function _doOverwriteSave(){
     err.name='OverwritePermission';throw err;
   }
   try{
-    await _writeAndVerify(fileHandle,blob);
+    return await _writeAndVerify(fileHandle,json);
   }catch(e){
     const err=new Error(e.message);
-    // 照合エラー以外は、元ファイルは差し替わっていない
-    err.name=e.name==='VerifyError'?'OverwriteVerifyFailed':'OverwriteFailed';
+    err.fileName=fileHandle.name;
+    if(e.name==='VerifyError'){
+      // ファイルは書き換わったが内容が正しくない → 退避ファイルを必ず作る
+      err.name='OverwriteVerifyFailed';
+      err.expected=e.expected;err.actual=e.actual;
+      err.rescue=_downloadRescue(json);
+    } else {
+      // 書き込み途中の失敗 → 元のファイルは差し替わっていない
+      err.name='OverwriteFailed';
+    }
     throw err;
   }
-  _markSaved('💾 上書き保存完了');
-  return true;
 }
 
-// 保存エラーの表示（キャンセルは無言）
-function _reportSaveError(e){
-  if(!e||e.name==='AbortError') return;
-  if(e.name==='PickedFileEmptied'){
-    alert(e.message);
-    return;
+// ─── 保存結果の表示 ─────────────────────────────────────────────
+// 成功：自動で消えるお知らせ（クリックでも消える）
+function _showSaveToast(res){
+  let el=document.getElementById('save-toast');
+  if(el) el.remove();
+  el=document.createElement('div');
+  el.id='save-toast';
+  el.style.cssText='position:fixed;right:18px;bottom:18px;z-index:10001;max-width:440px;'+
+    'background:#fff;border-left:6px solid #2e7d32;border-radius:8px;padding:14px 18px;'+
+    'box-shadow:0 4px 20px rgba(0,0,0,.3);font-size:13px;line-height:1.7;color:#1a2d34;cursor:pointer';
+  const body=res.verified
+    ?`<div style="font-weight:700;color:#2e7d32;font-size:14px;margin-bottom:4px">✅ 正常に保存されました</div>
+      <div style="margin-bottom:6px">保存されたファイルが、いまアプリで表示している内容と一致していることを確認しました。</div>`
+    :`<div style="font-weight:700;color:#2e7d32;font-size:14px;margin-bottom:4px">💾 ダウンロードしました</div>
+      <div style="margin-bottom:6px">このブラウザでは、保存したファイルの内容を確認できません。</div>`;
+  el.innerHTML=body+
+    `<div>ファイル：${_esc(res.name)}</div>
+     <div>サイズ：${_fmtSize(res.size)}</div>
+     <div>保存日時：${_fmtTime(res.at)}</div>`;
+  document.body.appendChild(el);
+  el.onclick=()=>el.remove();
+  setTimeout(()=>{if(el.isConnected)el.remove();},6000);
+}
+// 失敗：選択肢付きダイアログ。押されたボタンの value を返す。
+function _showSaveDialog({title,html,buttons}){
+  return new Promise(resolve=>{
+    const old=document.getElementById('save-dialog-bg');
+    if(old) old.remove();
+    const bg=document.createElement('div');
+    bg.id='save-dialog-bg';
+    bg.style.cssText='position:fixed;inset:0;z-index:10002;background:rgba(0,0,0,.45);'+
+      'display:flex;align-items:center;justify-content:center';
+    const box=document.createElement('div');
+    box.style.cssText='background:#fff;border-top:6px solid #c62828;border-radius:8px;padding:20px 24px;'+
+      'max-width:560px;width:calc(100% - 40px);box-shadow:0 6px 28px rgba(0,0,0,.4);'+
+      'font-size:13px;line-height:1.75;color:#1a2d34';
+    box.innerHTML=`<div style="font-weight:700;color:#c62828;font-size:15px;margin-bottom:10px">${title}</div>
+      <div style="margin-bottom:16px">${html}</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end"></div>`;
+    const row=box.lastElementChild;
+    buttons.forEach(b=>{
+      const btn=document.createElement('button');
+      btn.textContent=b.label;
+      btn.style.cssText='padding:8px 16px;border-radius:5px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit;'+
+        (b.primary?'background:#324851;color:#fff;border:none':'background:#fff;color:#324851;border:1px solid #324851');
+      btn.onclick=()=>{bg.remove();resolve(b.value);};
+      row.appendChild(btn);
+    });
+    bg.appendChild(box);
+    document.body.appendChild(bg);
+  });
+}
+const _BTN_RETRY={label:'もう一度上書き保存する',value:'retry',primary:true};
+const _BTN_SAVEAS={label:'別の場所に名前を付けて保存する',value:'saveas',primary:true};
+function _rescueLine(name){
+  return name
+    ?`・データを守るため、退避用ファイル「<b>${_esc(name)}</b>」をダウンロードフォルダに保存しました（ブラウザのダウンロード一覧で確認できます）。<br>`+
+     `　ただし、アプリからはこの退避用ファイルが正しく保存されたかを確かめられません。<br>`
+    :`・退避用ファイルを作れませんでした。<br>`;
+}
+const _CLOSE_WARN=
+  '・保存が成功するまで、アプリを閉じないでください。閉じようとすると、ブラウザが「このサイトを離れますか？」と確認します。そのときは「<b>キャンセル</b>」を選んでください。<br>';
+
+// 失敗内容に応じてダイアログを表示し、選ばれた次の操作を返す（'retry' / 'saveas' / 'close'）
+async function _showSaveFailure(e){
+  const cause=`<div style="margin-top:8px;font-size:11px;color:#777">（原因：${_esc(e.message)}）</div>`;
+  if(e.name==='OverwriteFailed'){
+    return _showSaveDialog({
+      title:'⚠ 上書き保存できませんでした',
+      html:`・保存先のファイル「${_esc(e.fileName)}」は、上書き前の状態のまま残っています。<br>`+
+        `・今回入力した内容は、このアプリの中に残っています。アプリを閉じなければ失われません。<br>`+
+        `・同期フォルダ（Google ドライブなど）やネットワーク上の保存先では、一時的に書き込めないことがあります。<br>`+
+        `<b>次のどれかを選んでください。</b>`+cause,
+      buttons:[_BTN_RETRY,{..._BTN_SAVEAS,primary:false},{label:'あとで（閉じる）',value:'close'}]
+    });
   }
-  if(e.name==='OverwriteFailed'||e.name==='OverwriteVerifyFailed'){
-    const head=e.name==='OverwriteFailed'
-      ?'上書き保存に失敗しました。元のファイルは変更されていません（今回の変更は保存されていません）。'
-      :'上書き保存の確認でファイルの内容が一致しませんでした。ファイルが正しく保存されていない可能性があります。';
-    if(confirm(head+'\n\n（原因：'+e.message+'）\n\n'+
-      '念のため、現在のデータを退避用ファイルとしてダウンロードフォルダに保存しますか？')){
-      try{_downloadBlob(new Blob([makeJsonData()],{type:'application/json'}),_rescueFileName());}catch(_){}
-    }
-    return;
+  if(e.name==='OverwriteVerifyFailed'){
+    _setSaveRisk(true);
+    const sizes=e.actual==null
+      ?`（書き込んだデータ：${e.expected.toLocaleString('ja-JP')} バイト／保存されたファイル：読み取りできず）`
+      :`（書き込んだデータ：${e.expected.toLocaleString('ja-JP')} バイト／保存されたファイル：${e.actual.toLocaleString('ja-JP')} バイト）`;
+    return _showSaveDialog({
+      title:'⚠ 保存したファイルを確認したところ、正しく保存されていませんでした',
+      html:`・保存先のファイル「${_esc(e.fileName)}」はすでに書き換わっていて、中身が欠けているおそれがあります。<br>`+
+        _rescueLine(e.rescue)+
+        `・今回入力した内容を含む正しいデータは、このアプリの中にあります。<b>アプリを閉じると、アプリの中のデータは失われます。</b><br>`+
+        _CLOSE_WARN+
+        `<b>次のどちらかで、保存し直してください。</b>`+
+        `<div style="margin-top:8px;font-size:11px;color:#777">${sizes}</div>`,
+      buttons:[_BTN_RETRY,_BTN_SAVEAS]
+    });
+  }
+  if(e.name==='PickedFileFailed'){
+    if(appStarted) _setSaveRisk(true);
+    return _showSaveDialog({
+      title:'⚠ 選んだファイルに保存できませんでした',
+      html:`・ブラウザの仕組みにより、選んだファイル「${_esc(e.fileName)}」の中身は空または不完全になっています。<br>`+
+        _rescueLine(e.rescue)+
+        `・今回入力した内容を含むデータは、このアプリの中に残っています。<br>`+
+        (appStarted?_CLOSE_WARN:'')+
+        `・同期フォルダ（Google ドライブ・OneDrive など）やネットワーク上の保存先で起きやすい現象です。パソコン内の「ドキュメント」などを保存先に選んでください。`+cause,
+      buttons:[_BTN_SAVEAS,{label:'閉じる',value:'close'}]
+    });
   }
   alert('保存に失敗しました：'+e.message);
+  return 'close';
 }
 
-// 名前を付けて保存（成否を返す）
-async function _saveAsCore(){
-  if(_loadedFromJson){
-    alert(
-      '読み込んだファイルは JSON 形式（.json）です。\n\n'+
-      '保存すると SW4 形式（.sw4）の新しいファイルが作成されます。\n'+
-      'ファイルが2つになりますので、今後は更新日時が新しい SW4 ファイルを使用してください。\n\n'+
-      '※ファイルの拡張子が表示されていない場合は、ファイル名やアイコンで区別してください。'
-    );
+// ─── 保存が正しく完了していない状態の帯 ─────────────────────────
+function _setSaveRisk(on){
+  _saveRisk=on;
+  let el=document.getElementById('save-risk-banner');
+  if(on&&!el){
+    el=document.createElement('div');
+    el.id='save-risk-banner';
+    el.style.cssText='position:fixed;top:46px;left:0;right:0;z-index:150;background:#c62828;color:#fff;'+
+      'font-size:12px;font-weight:700;padding:7px 16px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.3)';
+    el.innerHTML='⚠ 保存が正しく完了していません。アプリを閉じる前に、必ず保存し直してください。'+
+      '<button id="srb-save" style="margin-left:10px;padding:3px 10px;background:#fff;color:#c62828;border:none;border-radius:4px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit">上書き保存</button>'+
+      '<button id="srb-saveas" style="margin-left:8px;padding:3px 10px;background:#fff;color:#c62828;border:none;border-radius:4px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit">名前を付けて保存</button>';
+    document.body.appendChild(el);
+    document.getElementById('srb-save').onclick=()=>saveToFile();
+    document.getElementById('srb-saveas').onclick=()=>saveAsNewFile();
   }
-  try{
-    return await _doSaveToFile();
-  }catch(e){
-    _reportSaveError(e);
-    return false;
-  }
+  if(!on&&el) el.remove();
+  updateBannerMargin();
 }
-// 上書き保存（Ctrl+S・💾ボタン）。上書き先がなければ「名前を付けて保存」になる。成否を返す。
-async function saveToFile(){
-  if(_saveBusy) return false;
-  _saveBusy=true;
+
+// ─── 保存の入口 ─────────────────────────────────────────────────
+function _onSaveSuccess(res){
+  _setSaveRisk(false);
+  hasUnsavedChanges=false;
+  updateSourceNameDisplay();
+  updateSaveStatus();
+  _showSaveToast(res);
+}
+// 保存を1回試みる。{ok,res} / {ok:false,error} / {ok:false}（キャンセル）
+async function _saveOnce(kind){
   try{
-    if(_hasOverwriteTarget()){
+    if(kind==='auto'&&_hasOverwriteTarget()){
       try{
-        return await _doOverwriteSave();
+        return {ok:true,res:await _doOverwriteSave()};
       }catch(e){
         // 書き込み許可が得られなかった場合は「名前を付けて保存」に切り替える
-        if(e.name==='OverwritePermission') return await _saveAsCore();
-        _reportSaveError(e);
-        return false;
+        if(e.name!=='OverwritePermission') throw e;
       }
     }
-    return await _saveAsCore();
-  }finally{
-    _saveBusy=false;
+    if(_loadedFromJson){
+      alert(
+        '読み込んだファイルは JSON 形式（.json）です。\n\n'+
+        '保存すると SW4 形式（.sw4）の新しいファイルが作成されます。\n'+
+        'ファイルが2つになりますので、今後は更新日時が新しい SW4 ファイルを使用してください。\n\n'+
+        '※ファイルの拡張子が表示されていない場合は、ファイル名やアイコンで区別してください。'
+      );
+    }
+    return {ok:true,res:await _doSaveToFile()};
+  }catch(e){
+    if(e.name==='AbortError') return {ok:false};
+    return {ok:false,error:e};
   }
 }
-// 名前を付けて保存（Ctrl+Shift+S・📝ボタン）。成否を返す。
-async function saveAsNewFile(){
+async function _runSave(kind){
   if(_saveBusy) return false;
-  _saveBusy=true;
-  try{
-    return await _saveAsCore();
-  }finally{
-    _saveBusy=false;
+  // 教科の齟齬がある間は、どの経路（ボタン・赤い帯・Ctrl+S）からも保存しない
+  if(mismatchActive){
+    alert(
+      '週案データに未登録の教科が残っているため、このままでは保存できません。\n\n'+
+      '画面上部のオレンジ色の帯で「最終保存ファイルを再読込」か「この状態で続ける」を選んでから、保存してください。'
+    );
+    return false;
   }
+  _saveBusy=true;
+  let r;
+  try{ r=await _saveOnce(kind); }finally{ _saveBusy=false; }
+  if(r.ok){ _onSaveSuccess(r.res); return true; }
+  if(!r.error) return false; // キャンセル
+  const next=await _showSaveFailure(r.error);
+  if(next==='retry')  return _runSave('auto');
+  if(next==='saveas') return _runSave('saveas');
+  return false;
 }
+// 上書き保存（Ctrl+S・💾ボタン）。上書き先がなければ「名前を付けて保存」になる。成否を返す。
+function saveToFile(){ return _runSave('auto'); }
+// 名前を付けて保存（Ctrl+Shift+S・📝ボタン）。成否を返す。
+function saveAsNewFile(){ return _runSave('saveas'); }
 // 必須項目設定後：保存→読み戻し（保存に成功したときだけ読み戻す）
 async function saveAndReload(){
   const ok=await saveToFile();
@@ -1510,8 +1640,13 @@ function updateSaveStatus(){
   }
 }
 function updateBannerMargin(){
-  const mismatchH=document.getElementById('mismatch-banner').style.display!=='none'?36:0;
-  document.getElementById('sembar').style.marginTop=mismatchH>0?mismatchH+'px':'';
+  const riskEl=document.getElementById('save-risk-banner');
+  const riskH=riskEl?riskEl.offsetHeight||36:0;
+  const mb=document.getElementById('mismatch-banner');
+  mb.style.top=(46+riskH)+'px';
+  const mismatchH=mb.style.display!=='none'?36:0;
+  const total=riskH+mismatchH;
+  document.getElementById('sembar').style.marginTop=total>0?total+'px':'';
 }
 // 必須項目の未入力チェック（学年・表示名・担任名）
 function getMissingRequired(){
@@ -4854,20 +4989,26 @@ async function _setupSaveAndEnter(){
   const msgBox=document.getElementById('setup-save-msg');
   const msgText=document.getElementById('setup-save-msg-text');
   msgBox.style.display='none';
+  let res;
   try{
-    await _doSaveToFile();
-    _enterAppInternal();
+    res=await _doSaveToFile();
   }catch(e){
     if(e.name==='AbortError'){
       msgText.textContent='保存をキャンセルしました。データを保護するために保存してから開始することをお勧めします。';
-    } else if(e.name==='PickedFileEmptied'){
-      alert(e.message);
-      msgText.textContent='選んだファイルへの書き込みに失敗しました。退避用ファイルをダウンロードフォルダに保存しました。保存先をパソコン内の「ドキュメント」などに変えて、もう一度保存してください。';
+    } else if(e.name==='PickedFileFailed'){
+      msgText.textContent='選んだファイルへの書き込みに失敗しました。保存先をパソコン内の「ドキュメント」などに変えて、もう一度保存してください。';
+      msgBox.style.display='block';
+      const next=await _showSaveFailure(e);
+      if(next==='saveas') await _setupSaveAndEnter();
+      return;
     } else {
       msgText.textContent='保存に失敗しました：'+e.message;
     }
     msgBox.style.display='block';
+    return;
   }
+  _enterAppInternal();
+  _showSaveToast(res);
 }
 
 // 起動画面を抜けてメインUIへ移行（必須項目チェック済み）
@@ -5734,7 +5875,7 @@ function init(){
   document.addEventListener('keyup',e=>{if(e.key==='Shift') window._scheduleShiftDown=false;});
   // 未保存時のタブ閉じ警告
   window.addEventListener('beforeunload',e=>{
-    if(appStarted&&hasUnsavedChanges){
+    if(appStarted&&(hasUnsavedChanges||_saveRisk)){
       e.preventDefault();
       e.returnValue=''; // Chrome要件
     }
